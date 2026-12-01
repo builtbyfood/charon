@@ -11,5 +11,12 @@ fn main() {
         }
         return;
     }
+    // `--agent-hook <port> <token>`: a Claude Code hook (Round 5) forwarding its
+    // JSON to the running app; always exits 0 at once.
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--agent-hook") {
+        charon_lib::agents::hooks::forward(&args);
+        return;
+    }
     charon_lib::run()
 }

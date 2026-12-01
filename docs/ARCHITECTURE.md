@@ -106,6 +106,96 @@ One SSH connection carries several channels; which one a feature uses matters.
 Saves on every backend are atomic (temp file, rename) and restore the original's
 owner and mode afterwards: chown first, then chmod, since chown clears setuid.
 
+## Desktop tabs (RDP / VNC, Round 4)
+
+The desktop client runs in the webview (IronRDP's wasm backend, noVNC) and draws
+on a canvas; Rust supplies the network path. `desktop_connect` resolves the node
+(host, port, credential, jump host, `Settings.desktop`), registers a
+`DesktopSession` (kind `rdp`/`vnc`, no terminal) under the tab's session id, and
+adds a single-use route to the bridge (`bridge.rs`, one WebSocket listener on
+127.0.0.1 started on first use). The route fixes where it dials: `TcpDial`, or
+`TunnelDial` (`ssh::Tunnel`, direct-tcpip through the jump hosts, their host keys
+asked on `ssh:hostkey:{id}`). The certificate check (`PromptCert`) is TOFU in
+`data/known_certs.json`, asked on `desktop:cert:{id}`.
+
+- **RDP**: RDCleanPath. The bridge forwards the X.224 request, does TLS with the
+  server, checks the certificate and hands the X.224 reply and chain back; the
+  client then does NLA (CredSSP) itself, so it is given the password for that
+  connection. Display Control resizes the remote desktop as the pane changes.
+- **VNC**: the bridge does the RFB security handshake (VNC password, VeNCrypt
+  X.509) with the vault's password and tells noVNC "security None"; the password
+  never reaches the webview.
+- **Moving windows**: a desktop tab carries no screen; `detach` drops the
+  connection, the session (and an MCP grant) stays, the new window reconnects
+  with the same session id.
+- **MCP**: `mcp/desktop.rs` gates and logs `desktop_*`; the tab that owns the
+  session does the work (`mcp:desktop`, answered with `mcp_answer`): screenshots
+  from the canvas, input as RDP scancodes / unicode or VNC keysyms
+  (`desktopkeys.ts`). Control is a per-session grant (`desktop::Grants`).
+- **Copying files**: the web client's own clipboard file transfer
+  (`RdpFileTransferProvider`, MS-RDPECLIP file lists). Files the remote copies are
+  saved where the user picks (`desktop_save_target` checks each untrusted name,
+  `desktop_file_write` writes chunks with a binary IPC body); files sent go on the
+  remote clipboard (`desktop_files_list` / `desktop_file_read`), pasted remotely.
+- **Shared folders (drives)**: the wasm client has no drive backend, so the bridge
+  serves the rdpdr channel itself (`bridge/rdpdr.rs`): `Injector` appends `rdpdr`
+  to the Connect Initial's channels, removes its id from the Connect Response,
+  joins it before the client's first join (swallowing the confirm) and takes its
+  Send Data Indications; `DriveWorker` runs IronRDP's `Rdpdr` with the native
+  backend (`ironrdp-rdpdr-native`, confined to each folder; `desktop/drives.rs`)
+  on its own thread, and its answers go to the server between whole client PDUs.
+- **Reconnect**: the tab retries an unexpected drop 5 times with backoff
+  (`autoreconnect.ts`); a logoff or admin disconnect ends cleanly.
+
+## Port forwards (Round 6)
+
+`Settings.forwards` on SSH nodes and folders (merged by id, `forwards_off` to
+switch inherited ones off; `forwards::merge`, mirrored in `tree.ts`).
+
+- **Pure** (`forwards/mod.rs`): the model, `-L/-R/-D` specs, quick-connect,
+  ssh_config and PuTTY spellings, labels, named errors. `forwards/socks.rs`:
+  SOCKS5 server side (no auth, CONNECT; names passed on unresolved).
+- **Runner** (`forwards/run.rs`): `Forwards` in AppState, one entry per SSH
+  session. `session_open_ssh` registers the node's effective forwards plus the
+  quick-connect ones and starts the auto ones; `session_close` ends them. Local
+  and dynamic forwards listen here and open `direct-tcpip` per connection; remote
+  ones ask the server (`tcpip-forward`) and connect each `forwarded-tcpip` channel
+  out from here. All of it is over the `Tunnels` trait, which `ssh/forward.rs`
+  implements on the target's handle (so jump hosts carry it), and the tests fake.
+- **UI**: the editor's Port forwards rows (`NodeEditor.svelte`, `forwards.ts`),
+  the ⇄ chip in an SSH tab's status bar (`ForwardsChip.svelte`, polls
+  `forwards_list`), the sidebar ⇄ badge, quick-connect flags.
+- **MCP** (`mcp/forwards.rs`): `list_forwards`, `open_forward`, `close_forward`.
+
+## Claude Code sessions (Agents, Round 5)
+
+Behind profile `agents.enabled` (docs/ROUND5.md). Only Claude Code's public
+surfaces are used: the CLI, the transcripts, hooks.
+
+- **Listing** (`agents/host.rs`): `~/.claude/projects/*/<uuid>.jsonl`, the head and
+  tail of each file only (`agents::summarize`: cwd, first prompt, title, model,
+  cost). The Agents panel (`AgentsPanel.svelte`, `agentlist.ts`) merges them with
+  the live sessions (`agents/live.rs`) by session id.
+- **Headless** (`agents/run.rs`): one `claude -p --input-format stream-json
+  --output-format stream-json --verbose --permission-prompt-tool stdio` per Agent
+  tab (`AgentPane.svelte`, `agentchat.ts`). Prompts are user lines on stdin; the
+  output lines go to the tab as `agent:event:{id}`. A `can_use_tool` control
+  request is put to the user (`agent:approve`, answered with `mcp_answer`, logged
+  to `mcp.log` as `agent:<Tool>`) and answered with a `control_response` on stdin.
+  "Allow … for this session" adds scoped allows (`agents/scope.rs`: first word for
+  shells, folder for file tools, never for the always-ask list), shown as
+  revocable chips in the tab (`agent:event` kind `allows`, `agent_revoke`).
+  `Run` takes any reader/writer pair, so an SSH exec channel can drive it (5.2).
+- **In a terminal tab**: `agent_terminal` writes `data/agents/<id>.settings.json`
+  (hooks for every event → `"<charon.exe>" --agent-hook <port> <token>`, user-only
+  ACL) and returns the `claude --resume|--session-id … --settings <file>` line the
+  local tab types after its first prompt (`Terminal.svelte` `typeRun`). The hook
+  process posts the event to `agents/hooks.rs` (127.0.0.1, token per session),
+  which sets the badge (`agents::hook_state`). The file goes on `SessionEnd`, when
+  the tab closes, or at the next start.
+- **Watch**: `agent_transcript(session, offset)` returns the conversation records
+  from a byte offset (whole lines), polled by a read-only Agent tab.
+
 ## Persistence
 
 `AppPaths` decides where everything lives:
@@ -176,5 +266,5 @@ only the fields the user typed. The backend merges them into the stored secret
 - [x] Tip-of-the-day from `docs/tips.yaml`, community-extendable
 
 ### Later
-- RDP/VNC (launch external client first, embed later), X11 helper on Windows,
-  session recording/replay, team-shared connection trees.
+- X11 helper on Windows, session recording/replay, team-shared connection trees.
+  (RDP/VNC in a tab shipped in Round 4, see above.)

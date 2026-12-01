@@ -11,6 +11,7 @@
 mod channel;
 mod connect;
 mod exec;
+pub mod forward;
 
 use crate::session::Session;
 use anyhow::{anyhow, Context, Result};
@@ -24,6 +25,7 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 
 use channel::Cmd;
 use connect::Handler;
+pub use connect::{RawShell, Tunnel};
 
 pub struct SshParams {
     pub host: String,
@@ -210,7 +212,9 @@ impl std::fmt::Display for SshError {
 impl std::error::Error for SshError {}
 
 pub struct SshSession {
-    handle: Mutex<Handle<Handler>>,
+    handle: Arc<Mutex<Handle<Handler>>>,
+    /// Where the server's `forwarded-tcpip` channels go (remote forwards).
+    routes: Arc<forward::Routes>,
     /// Bastion sessions, kept alive for as long as the target session lives.
     jumps: Mutex<Vec<Handle<Handler>>>,
     tx: mpsc::Sender<Cmd>,
@@ -252,6 +256,13 @@ impl Session for SshSession {
 
     async fn ssh_password(&self) -> Option<String> {
         self.auth_password.clone()
+    }
+
+    fn tunnels(&self) -> Option<Arc<dyn crate::forwards::run::Tunnels>> {
+        Some(Arc::new(forward::SshTunnels {
+            handle: self.handle.clone(),
+            routes: self.routes.clone(),
+        }))
     }
 
     async fn exec_channel(&self, cmd: &str) -> Result<(Vec<u8>, i32)> {

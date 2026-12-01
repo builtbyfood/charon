@@ -5,7 +5,9 @@
   import { serialListPorts, type Node, type Settings, type SecretMeta, type PortInfo } from "./api";
   import { formFromSettings, settingsFromForm } from "./nodeform";
   import { PALETTE } from "./tree";
+  import { emptyRow, flag, isLoopback, label as fwdLabel, newId } from "./forwards";
   import FontPicker from "./FontPicker.svelte";
+  import { open as pickOpen } from "@tauri-apps/plugin-dialog";
 
   let { node, inherited, creds, isNew, onsave, oncancel }: {
     node: Node;
@@ -26,8 +28,13 @@
   let kind = $state<Node["kind"]>(node.kind);
   const isLocal = $derived(kind === "local");
   const isSerial = $derived(kind === "serial");
+  const isDesktop = $derived(kind === "rdp" || kind === "vnc");
   /** Fields the panel hides for the current type. */
-  const isSsh = $derived(!isFolder && !isLocal && !isSerial);
+  const isSsh = $derived(!isFolder && !isLocal && !isSerial && !isDesktop);
+  /** Has a host to reach (SSH, RDP, VNC). */
+  const isRemote = $derived(isSsh || isDesktop);
+  const defaultPort = $derived(kind === "rdp" ? 3389 : kind === "vnc" ? 5900 : 22);
+  const inhResize = $derived(`inherit: ${inherited.desktop?.resize ?? "dynamic"}`);
 
   // Form state: strings for text inputs, "" = inherit. Mapping lives in nodeform.ts.
   // svelte-ignore state_referenced_locally
@@ -44,13 +51,28 @@
   const inhCred = $derived(inherited.credential ? `inherit: ${inherited.credential}` : "none");
   const inhShell = $derived(`inherit: ${inherited.shell_integration === false ? "off" : "on"}`);
   const inhMcp = $derived(`inherit: ${inherited.mcp_tier ?? "read"}`);
+  const inhDrives = $derived(inherited.desktop?.drives?.length ? inherited.desktop.drives.map((d) => d.name).join(", ") : "none");
+
+  // Forwards from the folders (minus those a folder switched off); this node can switch them off too.
+  const inhFwds = $derived((inherited.forwards ?? []).filter((x) => !(inherited.forwards_off ?? []).includes(x.id)));
+  function setOff(id: string, off: boolean) {
+    f.forwardsOff = off ? [...new Set([...f.forwardsOff, id])] : f.forwardsOff.filter((x) => x !== id);
+  }
+
+  /** RDP shared folders: pick a folder for row `i` (its name defaults to the folder's). */
+  async function browseDrive(i: number) {
+    const r = await pickOpen({ directory: true, title: "Folder to share with the remote desktop" }).catch(() => null);
+    if (typeof r !== "string" || !f.drives) return;
+    f.drives[i].path = r;
+    if (!f.drives[i].name.trim()) f.drives[i].name = r.split(/[\\/]/).filter(Boolean).pop()?.replace(/:$/, "") || "Share";
+  }
 
   function submit(e: SubmitEvent) {
     e.preventDefault();
     error = "";
-    const n = name.trim() || (isSsh ? f.host.trim() : isSerial ? f.serialPort.trim() : ""); // hosts default to their address
+    const n = name.trim() || (isRemote ? f.host.trim() : isSerial ? f.serialPort.trim() : ""); // hosts default to their address
     if (!n) { error = "name is required"; return; }
-    if (isSsh && !f.host.trim() && !inherited.host) { error = "host is required (nothing inherited)"; return; }
+    if (isRemote && !f.host.trim() && !inherited.host) { error = "host is required (nothing inherited)"; return; }
     const r = settingsFromForm(f, kind);
     if (!r.ok) { error = r.error; return; }
     onsave({ ...node, kind, name: n, settings: r.settings });
@@ -62,7 +84,7 @@
 
 <div class="backdrop" role="presentation" onclick={(e) => { if (e.target === e.currentTarget) oncancel(); }}>
   <form class="dialog" onsubmit={submit}>
-    <h2>{isNew ? "New" : "Edit"} {isFolder ? "folder" : isLocal ? "local terminal" : isSerial ? "serial console" : "host"}</h2>
+    <h2>{isNew ? "New" : "Edit"} {isFolder ? "folder" : isLocal ? "local terminal" : isSerial ? "serial console" : kind === "rdp" ? "RDP desktop" : kind === "vnc" ? "VNC desktop" : "host"}</h2>
 
     {#if isNew && !isFolder}
       <label>Type
@@ -70,13 +92,15 @@
           <option value="ssh">SSH host</option>
           <option value="local">Local terminal</option>
           <option value="serial">Serial console</option>
+          <option value="rdp">RDP desktop (Windows)</option>
+          <option value="vnc">VNC desktop</option>
         </select>
       </label>
     {/if}
 
     <label>Name
       <!-- svelte-ignore a11y_autofocus -->
-      <input bind:value={name} autofocus spellcheck="false" placeholder={isSsh ? "defaults to host" : isSerial ? "defaults to port" : ""} />
+      <input bind:value={name} autofocus spellcheck="false" placeholder={isRemote ? "defaults to host" : isSerial ? "defaults to port" : ""} />
     </label>
 
     {#if isSerial}
@@ -122,16 +146,73 @@
       </label>
     {/if}
 
-    <div class="two" hidden={!isSsh && !isFolder}>
+    <div class="two" hidden={!isRemote && !isFolder}>
       <label>User
-        <input bind:value={f.user} placeholder={inherited.user ?? "(current user)"} spellcheck="false" class="mono" />
+        <input bind:value={f.user} placeholder={inherited.user ?? (kind === "vnc" ? "(if the server asks)" : isDesktop ? "e.g. alice (domain below)" : "(current user)")} spellcheck="false" class="mono" />
       </label>
       <label>Port
-        <input bind:value={f.port} placeholder={String(inherited.port ?? 22)} inputmode="numeric" class="mono" />
+        <input bind:value={f.port} placeholder={String(inherited.port ?? defaultPort)} inputmode="numeric" class="mono" />
       </label>
     </div>
 
-    <label hidden={!isSsh && !isFolder && !isLocal}>{isLocal ? "Credential (sudo password, Unix)" : "Credential"}
+    {#if isDesktop || isFolder}
+      <div class="two">
+        {#if kind !== "vnc"}
+          <label>Domain <span class="dim">RDP (NLA)</span>
+            <input bind:value={f.domain} placeholder={inherited.desktop?.domain ?? "none"} spellcheck="false" class="mono" />
+          </label>
+        {/if}
+        <label>Desktop size
+          <select bind:value={f.resize} class:inh={f.resize === ""}>
+            <option value="">({inhResize})</option>
+            <option value="dynamic">follow the pane</option>
+            <option value="fit">scale to fit</option>
+            <option value="fixed">fixed size</option>
+          </select>
+        </label>
+      </div>
+      {#if (f.resize || inherited.desktop?.resize) === "fixed"}
+        <div class="two">
+          <label>Width <input bind:value={f.width} placeholder={String(inherited.desktop?.width ?? 1920)} inputmode="numeric" class="mono" /></label>
+          <label>Height <input bind:value={f.height} placeholder={String(inherited.desktop?.height ?? 1080)} inputmode="numeric" class="mono" /></label>
+        </div>
+      {/if}
+      {#if kind !== "vnc"}
+        <div class="field">
+          <span>Shared folders <span class="dim">RDP: local folders the remote sees as drives</span></span>
+          {#if f.drives === null}
+            <div class="drow"><span class="inhv">inherit: {inhDrives}</span>
+              <button type="button" onclick={() => (f.drives = (inherited.desktop?.drives ?? []).map((d) => ({ ...d })))}>Set here</button></div>
+          {:else}
+            {#each f.drives as d, i (i)}
+              <div class="drow">
+                <input class="dname" bind:value={d.name} placeholder="name" spellcheck="false" aria-label="Drive name" />
+                <input class="mono dpath" bind:value={d.path} placeholder="folder" spellcheck="false" aria-label="Folder" />
+                <button type="button" onclick={() => browseDrive(i)} title="Pick the folder">…</button>
+                <label class="ro" title="The remote can read but not change, add or delete files"><input type="checkbox" bind:checked={d.read_only} /> read-only</label>
+                <button type="button" onclick={() => f.drives!.splice(i, 1)} aria-label="Remove {d.name || 'folder'}">✕</button>
+              </div>
+            {/each}
+            <div class="drow">
+              <button type="button" onclick={() => { f.drives!.push({ name: "", path: "", read_only: false }); browseDrive(f.drives!.length - 1); }}>Add folder…</button>
+              <button type="button" onclick={() => (f.drives = null)}>Inherit</button>
+              {#if f.drives.length && f.drives.some((x) => !x.read_only)}<span class="warn">the remote can change and delete files in read-write folders</span>{/if}
+            </div>
+          {/if}
+        </div>
+      {/if}
+      {#if kind !== "rdp"}
+        <label>View only <span class="dim">VNC: show the desktop, send no input</span>
+          <select bind:value={f.viewOnly} class:inh={f.viewOnly === ""}>
+            <option value="">(inherit: {inherited.desktop?.view_only ? "on" : "off"})</option>
+            <option value="true">on</option>
+            <option value="false">off</option>
+          </select>
+        </label>
+      {/if}
+    {/if}
+
+    <label hidden={!isRemote && !isFolder && !isLocal}>{isLocal ? "Credential (sudo password, Unix)" : "Credential"}
       <select bind:value={f.credential} class:inh={f.credential === ""}>
         <option value="">({inhCred})</option>
         {#each creds as c (c.name)}<option value={c.name}>{c.name}</option>{/each}
@@ -144,9 +225,47 @@
       <datalist id="charon-shells">{#each ["bash", "zsh", "fish", "sh", "ksh", "pwsh", "powershell", "cmd"] as s (s)}<option value={s}></option>{/each}</datalist>
     </label>
 
-    <label hidden={!isSsh && !isFolder}>Jump host
+    <label hidden={!isRemote && !isFolder}>Jump host
       <input bind:value={f.jump} placeholder={inherited.jump_host ?? "saved host name, or user@bastion:port"} spellcheck="false" class="mono" />
     </label>
+
+    {#if isSsh || isFolder}
+      <div class="field">
+        <span>Port forwards <span class="dim">-L: this machine listens, the server connects · -R: the server listens · -D: SOCKS5 proxy · auto: start with the session</span></span>
+        {#each inhFwds as fw (fw.id)}
+          {@const off = f.forwardsOff.includes(fw.id)}
+          <div class="frow inhrow" class:off title="From a folder: edit it there">
+            <span class="kflag">{flag(fw.kind)}</span><span class="mono flabel">{fwdLabel(fw)}</span>
+            {#if fw.auto}<span class="dim">auto</span>{/if}
+            <label class="ro" title="Switch this inherited forward off for {isFolder ? 'everything in this folder' : 'this host'}"><input type="checkbox" checked={!off} onchange={(e) => setOff(fw.id, !e.currentTarget.checked)} /> on</label>
+          </div>
+        {/each}
+        {#each f.forwards as r, i (r.id)}
+          <div class="frow">
+            <select bind:value={r.kind} aria-label="Forward type" class="fkind">
+              <option value="local">-L local</option>
+              <option value="remote">-R remote</option>
+              <option value="dynamic">-D SOCKS</option>
+            </select>
+            <input class="mono fbind" bind:value={r.bind} placeholder="127.0.0.1" spellcheck="false" aria-label="Listen address"
+              title={r.kind === "remote" ? "Address the server listens on" : "Address this machine listens on"} />
+            <input class="mono fport" bind:value={r.port} placeholder="port" inputmode="numeric" aria-label="Listen port" />
+            {#if r.kind !== "dynamic"}
+              <span class="dim">→</span>
+              <input class="mono fhost" bind:value={r.host} placeholder={r.kind === "remote" ? "host (from here)" : "host (from the server)"} spellcheck="false" aria-label="Target host" />
+              <input class="mono fport" bind:value={r.hostPort} placeholder="port" inputmode="numeric" aria-label="Target port" />
+            {/if}
+            <label class="ro"><input type="checkbox" bind:checked={r.auto} /> auto</label>
+            <button type="button" title="Duplicate" aria-label="Duplicate forward" onclick={() => f.forwards.splice(i + 1, 0, { ...r, id: newId(), port: "" })}>⧉</button>
+            <button type="button" aria-label="Remove forward" onclick={() => f.forwards.splice(i, 1)}>✕</button>
+          </div>
+          {#if r.bind.trim() && !isLoopback(r.bind)}
+            <span class="warn">exposes this forward to your network{r.kind === "remote" ? " (the server's; sshd needs GatewayPorts clientspecified or yes, or it binds 127.0.0.1)" : ""}</span>
+          {/if}
+        {/each}
+        <div class="frow"><button type="button" onclick={() => f.forwards.push(emptyRow())}>Add forward</button></div>
+      </div>
+    {/if}
 
     <div class="field">
       <span>Colour</span>
@@ -160,7 +279,7 @@
       </div>
     </div>
 
-    <div class="field">
+    <div class="field" hidden={isDesktop}>
       <span>Terminal font <span class="dim">blank = {inherited.font || inherited.font_size ? "inherit from the folder" : "the profile's (Settings → Appearance)"}</span></span>
       <FontPicker bind:family={f.font} bind:size={f.fontSize} inheritFamily={inherited.font} inheritSize={inherited.font_size}
         placeholder={inherited.font ? undefined : "profile default"} />
@@ -170,12 +289,12 @@
       <input bind:value={f.tags} placeholder={inherited.tags?.join(", ") ?? "prod, web"} spellcheck="false" />
     </label>
 
-    <label>Startup commands <span class="dim">one per line, run after the shell is up</span>
+    <label hidden={isDesktop}>Startup commands <span class="dim">one per line, run after the shell is up</span>
       <textarea bind:value={f.startup} rows="2" placeholder={inherited.startup?.join("\n") ?? ""} spellcheck="false" class="mono"></textarea>
     </label>
 
     <div class="two">
-      <label>Shell integration
+      <label hidden={isDesktop}>Shell integration
         <select bind:value={f.shellInt} class:inh={f.shellInt === ""}>
           <option value="">({inhShell})</option>
           <option value="true">on</option>
@@ -207,7 +326,7 @@
 
 <style>
   .backdrop { position: fixed; inset: 0; background: var(--overlay); display: grid; place-content: center; z-index: 10; }
-  .dialog { background: var(--bg-raised); border: 1px solid var(--line); border-radius: 6px; padding: 14px 16px; width: 440px; max-height: 90vh; overflow: auto; display: flex; flex-direction: column; gap: 8px; }
+  .dialog { background: var(--bg-raised); border: 1px solid var(--line); border-radius: 6px; padding: 14px 16px; width: min(540px, 94vw); max-height: 90vh; overflow: auto; display: flex; flex-direction: column; gap: 8px; }
   h2 { margin: 0 0 4px; font-size: 15px; font-weight: 600; }
   label, .field { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--fg-dim); }
   label input, label select, label textarea { color: var(--fg); }
@@ -228,4 +347,18 @@
   .err { color: var(--danger); margin: 0; }
   .row { display: flex; justify-content: flex-end; gap: 6px; margin-top: 4px; }
   .primary { border-color: var(--accent); }
+  .drow { display: flex; gap: 4px; align-items: center; color: var(--fg); }
+  .drow .dname { width: 90px; } .drow .dpath { flex: 1; min-width: 0; }
+  .drow .ro { flex-direction: row; align-items: center; gap: 3px; white-space: nowrap; }
+  .drow .ro input { width: auto; }
+  .inhv { color: var(--fg-dim); margin-right: auto; }
+  .warn { color: var(--warn); font-size: 11px; }
+  .frow { display: flex; gap: 4px; align-items: center; color: var(--fg); flex-wrap: wrap; }
+  .frow .fkind { width: 92px; } .frow .fbind { width: 92px; } .frow .fport { width: 56px; } .frow .fhost { flex: 1; min-width: 90px; }
+  .frow .ro { flex-direction: row; align-items: center; gap: 3px; white-space: nowrap; }
+  .frow .ro input { width: auto; }
+  .inhrow { color: var(--fg-dim); }
+  .inhrow .flabel { margin-right: auto; }
+  .inhrow.off .flabel { text-decoration: line-through; }
+  .kflag { font-family: var(--font-mono); font-size: 11px; padding: 0 4px; border: 1px solid var(--line); border-radius: 3px; }
 </style>

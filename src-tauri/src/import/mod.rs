@@ -7,6 +7,7 @@
 
 pub mod mobaxterm;
 pub mod putty;
+pub mod rdm;
 pub mod ssh_config;
 
 use crate::connections::{Kind, Node, Settings, Store};
@@ -29,6 +30,12 @@ pub struct ImportedHost {
     /// Terminal font family and size in px (PuTTY `Font` / `FontHeight`).
     pub font: Option<String>,
     pub font_size: Option<u16>,
+    /// What the entry connects with (ssh unless the source says rdp/vnc).
+    pub kind: Kind,
+    /// RDP: the Windows domain.
+    pub domain: Option<String>,
+    /// SSH port forwards (ssh_config `LocalForward` …, PuTTY `PortForwardings`).
+    pub forwards: Vec<crate::forwards::Forward>,
 }
 
 #[derive(Debug, Default)]
@@ -77,8 +84,8 @@ pub struct Duplicate {
     pub reason: &'static str,
 }
 
-/// An existing SSH node is a duplicate of `h` if it has the same name, or the
-/// same host and (effective) user. Folder-scoped name matching would let the
+/// An existing host node is a duplicate of `h` if it has the same name, or the
+/// same kind, host and (effective) user (an RDP and an SSH entry for one box are two). Folder-scoped name matching would let the
 /// same box in twice under different import folders, hence tree-wide.
 fn find_duplicate<'a>(
     existing: &'a [(Node, Settings)],
@@ -90,20 +97,21 @@ fn find_duplicate<'a>(
     let host = h.host.to_ascii_lowercase();
     existing
         .iter()
-        .find(|(_, eff)| {
-            eff.host.as_deref().map(|x| x.to_ascii_lowercase()) == Some(host.clone())
+        .find(|(n, eff)| {
+            n.kind == h.kind
+                && eff.host.as_deref().map(|x| x.to_ascii_lowercase()) == Some(host.clone())
                 && eff.user == h.user
         })
         .map(|(n, _)| (n, "same host+user"))
 }
 
-/// Every SSH node with its effective settings, computed once per import.
+/// Every host node (not folders) with its effective settings, computed once per import.
 fn existing_hosts(store: &Store) -> Result<Vec<(Node, Settings)>> {
     let all = store.all()?;
     let by_id: HashMap<&str, &Node> = all.iter().map(|n| (n.id.as_str(), n)).collect();
     Ok(all
         .iter()
-        .filter(|n| n.kind == Kind::Ssh)
+        .filter(|n| n.kind != Kind::Folder)
         .map(|n| {
             let mut chain = vec![n];
             let mut cur = n.parent_id.as_deref().and_then(|p| by_id.get(p).copied());
@@ -121,6 +129,11 @@ fn existing_hosts(store: &Store) -> Result<Vec<(Node, Settings)>> {
 }
 
 /// Dry run: nothing is written.
+fn same_mapping(a: &crate::forwards::Forward, b: &crate::forwards::Forward) -> bool {
+    (a.kind, &a.bind, a.port, &a.host, a.host_port)
+        == (b.kind, &b.bind, b.port, &b.host, b.host_port)
+}
+
 pub fn preview(store: &Store, parsed: &Parsed) -> Result<ImportPreview> {
     let existing = existing_hosts(store)?;
     let mut p = ImportPreview {
@@ -146,6 +159,7 @@ pub enum Source {
     SshConfig,
     Putty,
     MobaXterm,
+    Rdm,
 }
 
 impl Source {
@@ -154,6 +168,7 @@ impl Source {
             "ssh_config" => Self::SshConfig,
             "putty" => Self::Putty,
             "mobaxterm" => Self::MobaXterm,
+            "rdm" => Self::Rdm,
             other => bail!("unknown import kind {other:?}"),
         })
     }
@@ -164,6 +179,7 @@ impl Source {
             Self::SshConfig => "ssh config",
             Self::Putty => "PuTTY",
             Self::MobaXterm => "MobaXterm",
+            Self::Rdm => "Remote Desktop Manager",
         }
     }
 }
@@ -188,6 +204,12 @@ pub fn load(source: Source, path: Option<&Path>) -> Result<Parsed> {
             let text = std::fs::read_to_string(path)
                 .map_err(|e| anyhow::anyhow!("read {}: {e}", path.display()))?;
             Ok(mobaxterm::parse(&text))
+        }
+        Source::Rdm => {
+            let path = path.ok_or_else(|| anyhow::anyhow!("an .rdm export file is required"))?;
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| anyhow::anyhow!("read {}: {e}", path.display()))?;
+            Ok(rdm::parse(&text))
         }
     }
 }
@@ -245,10 +267,20 @@ pub fn apply(
             jump_host: h.jump_host,
             font: h.font,
             font_size: h.font_size,
+            desktop: h.domain.map(|d| crate::desktop::DesktopSettings {
+                domain: Some(d),
+                ..Default::default()
+            }),
+            forwards: (!h.forwards.is_empty()).then_some(h.forwards),
             ..Default::default()
         };
         if let (Some(n), DupPolicy::Overwrite) = (dup, policy) {
             // Keep id, place, name, colour, tags…; imported fields win where the import has them.
+            // Forwards already on the node (same mapping) are not added twice.
+            let mut imported = imported;
+            if let (Some(have), Some(new)) = (&n.settings.forwards, &mut imported.forwards) {
+                new.retain(|f| !have.iter().any(|h| same_mapping(h, f)));
+            }
             store.upsert(&Node {
                 settings: n.settings.merged_with(&imported),
                 ..n
@@ -260,7 +292,7 @@ pub fn apply(
         store.upsert(&Node {
             id: uuid::Uuid::new_v4().to_string(),
             parent_id: Some(parent.clone()),
-            kind: Kind::Ssh,
+            kind: h.kind,
             name,
             sort: 0,
             settings: imported,
@@ -351,6 +383,72 @@ pub(crate) fn home_join(rel: &str) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use crate::vault::FileVault;
+
+    #[test]
+    fn rdm_desktop_entries_become_rdp_and_vnc_nodes() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let vault = FileVault::open(dir.path());
+        vault.unlock("m").unwrap();
+        let parsed = rdm::parse(include_str!("fixtures/export.rdm"));
+        let r = apply(&store, &vault, Source::Rdm, parsed, DupPolicy::Skip).unwrap();
+        assert_eq!(r.added, 4);
+        let all = store.all().unwrap();
+        let dc = all.iter().find(|n| n.name == "dc01").unwrap();
+        assert_eq!(dc.kind, Kind::Rdp);
+        assert_eq!(
+            dc.settings
+                .desktop
+                .as_ref()
+                .and_then(|d| d.domain.as_deref()),
+            Some("CORP")
+        );
+        assert_eq!(dc.settings.credential, None, "passwords are never imported");
+        let parent = all
+            .iter()
+            .find(|n| Some(&n.id) == dc.parent_id.as_ref())
+            .unwrap();
+        assert_eq!(parent.name, "Prod");
+        assert_eq!(
+            all.iter()
+                .find(|n| n.name == "fedora console")
+                .unwrap()
+                .kind,
+            Kind::Vnc
+        );
+        assert_eq!(
+            all.iter().find(|n| n.name == "router").unwrap().kind,
+            Kind::Ssh
+        );
+        // Re-importing skips them all; an SSH node on the same host+user is not a duplicate of an RDP one.
+        let again = apply(
+            &store,
+            &vault,
+            Source::Rdm,
+            rdm::parse(include_str!("fixtures/export.rdm")),
+            DupPolicy::Skip,
+        )
+        .unwrap();
+        assert_eq!((again.added, again.skipped), (0, 4));
+        let ssh_same_box = Parsed {
+            hosts: vec![ImportedHost {
+                name: "dc01 shell".into(),
+                host: "dc01.corp.example".into(),
+                user: Some("alice".into()),
+                ..Default::default()
+            }],
+            warnings: vec![],
+        };
+        let r = apply(
+            &store,
+            &vault,
+            Source::SshConfig,
+            ssh_same_box,
+            DupPolicy::Skip,
+        )
+        .unwrap();
+        assert_eq!(r.added, 1);
+    }
 
     #[test]
     fn apply_creates_folder_skips_duplicates_and_links_keys() {

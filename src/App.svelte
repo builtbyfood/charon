@@ -3,7 +3,15 @@
   import Sidebar from "./lib/Sidebar.svelte";
   import Terminal from "./lib/Terminal.svelte";
   import EditorPane from "./lib/EditorPane.svelte";
+  import DesktopPane, { type DesktopOpen } from "./lib/DesktopPane.svelte";
+  import AgentPane, { type AgentOpen } from "./lib/AgentPane.svelte";
+  import { agentTerminal, agentTerminalClosed, onAgentApprove, onAgentApproveDone, type AgentApprove, type AgentStartOpts } from "./lib/api";
+  import { forwardsParseQuick, type Forward } from "./lib/api";
+  import { relaxedText } from "./lib/agentchat";
   import McpPanel from "./lib/McpPanel.svelte";
+  import { startMcpLive, activityOf } from "./lib/mcplive.svelte";
+  import { busy as mcpBusy } from "./lib/mcpactivity";
+  import { mcpStatus, onMcpRunning } from "./lib/api";
   import SettingsPanel from "./lib/SettingsPanel.svelte";
   import { diag } from "./lib/diag";
   import VaultUnlock from "./lib/VaultUnlock.svelte";
@@ -22,6 +30,8 @@
   import { broadcastTargets, fanOut, fanSudo, idleExpired } from "./lib/broadcast";
   import { broadcastCount, filesAllTarget, gridLayout, syncSplitFiles } from "./lib/splitview";
   import { sudoSendPassword, broadcastRoles, bcPublish, onBcState, bcHello, onBcHello, bcInput, onBcInput, focusWindow, type BcInput } from "./lib/api";
+  import { bcAlt as bcAltPublish, onBcAlt } from "./lib/api";
+  import { isDesktopKind, onMcpDesktopGrant, type McpDesktopGrant } from "./lib/api";
 
   import type { OpenTarget, TabSnapshot } from "./lib/Terminal.svelte";
   /** Terminal tabs carry an OpenTarget; the single editor tab has none.
@@ -31,7 +41,11 @@
    *  state from before Split, `popout` = it opens a Split pop-out window, carrying
    *  the `bundle` of the other tabs' stash tokens. */
   interface Tab { id: string; title: string; color?: string; font?: SessionFont; open?: OpenTarget; editor?: true; adopt?: TabSnapshot;
-    popped?: string; filesBefore?: boolean; popout?: true; bundle?: string[] }
+    popped?: string; filesBefore?: boolean; popout?: true; bundle?: string[];
+    /** An RDP/VNC tab (DesktopPane) instead of a terminal. */
+    desktop?: DesktopOpen;
+    /** A Claude Code Agent tab (AgentPane, Round 5). */
+    agent?: AgentOpen }
 
   // Every window runs this component. "main" has the sidebar, the editor and the
   // MCP prompts; tab windows ("tab-<token>", torn off the tab bar) hold terminals only.
@@ -60,6 +74,10 @@
       : editorOpenInMain({ path, fs, origin, via }); // the editor lives in the main window
   // Terminal instances by tab, for the tab-bar Files button.
   let terms = $state<Record<string, Terminal | undefined>>({});
+  // RDP/VNC tabs. Both kinds answer detach/undetach/focusTerm, which is all the
+  // tab moves and Split need; broadcast only ever talks to terminals.
+  let desks = $state<Record<string, DesktopPane | undefined>>({});
+  const pane = (id: string) => terms[id] ?? desks[id];
   let filesOpen = $state<Record<string, boolean>>({});
   function newInEditor() { ensureEditorTab(); tick().then(() => editorPane?.openUntitled()); }
   function sendToSession(text: string, session: string) { sessionWrite(session, text); }
@@ -77,8 +95,19 @@
   let bc = $state<{ on: boolean; selected: Set<string>; source: string | null; rev: number }>({ on: false, selected: new Set(), source: null, rev: 0 });
   let bcHint = $state("");
   const isTermTab = (t: Tab) => !!t.open && !t.editor;
-  const bcCount = $derived(broadcastCount(bc.selected, bc.source));
+  /** Tabs that can be ticked and shown in Split: terminals and desktops. */
+  const isPaneTab = (t: Tab) => isTermTab(t) || !!t.desktop;
+  // Ticked desktops are there for Split; they never receive broadcast input.
+  const bcCount = $derived(broadcastCount([...bc.selected].filter((id) => !tabs.some((t) => t.id === id && t.desktop)), bc.source));
   const broadcasting = $derived(bc.on && !!bc.source && bcCount > 1);
+  // Tabs (any window) with a full-screen program open: vim/nano in a target can be
+  // corrupted by broadcast keys meant for a shell, so say so while broadcasting.
+  let bcAlt = $state<Record<string, boolean>>({});
+  const altTargets = $derived([...bc.selected].filter((id) => id !== bc.source && bcAlt[id]).length);
+  function setAlt(tab: string, on: boolean) {
+    bcAlt[tab] = on;
+    bcAltPublish({ tab, on }).catch(() => {});
+  }
   /** Change the shared state here and tell the other windows (newest `rev` wins). */
   function publish(p: { on?: boolean; selected?: Set<string>; source?: string | null }) {
     bc = { on: p.on ?? bc.on, selected: p.selected ?? bc.selected, source: p.source !== undefined ? p.source : bc.source, rev: Math.max(Date.now(), bc.rev + 1) };
@@ -163,7 +192,7 @@
   // minimum pane size the grid scrolls by rows.
   let gridOn = $state(false);
   let popout = $state(false);
-  const gridIds = $derived(gridOn ? tabs.filter((t) => isTermTab(t) && (popout || bc.selected.has(t.id) || t.id === active)).map((t) => t.id) : []);
+  const gridIds = $derived(gridOn ? tabs.filter((t) => isPaneTab(t) && (popout || bc.selected.has(t.id) || t.id === active)).map((t) => t.id) : []);
   const gridActive = $derived(gridIds.length > 1 || (popout && gridIds.length > 0));
   let panesEl = $state<HTMLDivElement | null>(null);
   let panesW = $state(0), panesH = $state(0);
@@ -173,7 +202,7 @@
   function setGrid(on: boolean) {
     gridOn = on;
     // Every pane shown grabs the keyboard as it appears; hand it back to the active one.
-    tick().then(() => requestAnimationFrame(() => terms[active ?? ""]?.focusTerm()));
+    tick().then(() => requestAnimationFrame(() => pane(active ?? "")?.focusTerm()));
   }
   // Character size for the grid: the active pane's (falls back to an estimate).
   $effect(() => {
@@ -216,9 +245,9 @@
     try {
       for (const id of order) {
         const t = tabs.find((x) => x.id === id)!;
-        const snap = await terms[id]!.detach();
+        const snap = await pane(id)!.detach();
         const first = id === ids[0];
-        const json: Tab = { id, title: t.title, color: t.color, font: t.font, open: t.open, adopt: snap, filesBefore: splitSaved[id],
+        const json: Tab = { id, title: t.title, color: t.color, font: t.font, open: t.open, desktop: t.desktop, adopt: snap, filesBefore: splitSaved[id],
           ...(first ? { popout: true as const, bundle: done.map((d) => d.token) } : {}) };
         done.push({ id, token: await tabStash(JSON.stringify(json)) });
       }
@@ -231,7 +260,7 @@
       console.info(`[charon] split: popped out ${ids.length} pane(s) to ${label}`);
     } catch (e) {
       console.warn("[charon] split: pop-out failed", e);
-      for (const d of done) { await tabTake(d.token).catch(() => {}); terms[d.id]?.undetach(); }
+      for (const d of done) { await tabTake(d.token).catch(() => {}); pane(d.id)?.undetach(); }
       moveError = `could not pop out: ${String(e)}`; setTimeout(() => (moveError = ""), 4000);
     }
   }
@@ -266,6 +295,14 @@
   function setTimestamps(on: boolean) {
     if (!profile) return;
     profile.terminal.timestamps = on;
+    prefs = prefsFromProfile(profile);
+    persistProfile();
+  }
+  /** Switches flipped in a terminal (right-click menu, status bar) or Settings. */
+  function setPref(key: "copyOnSelect" | "flagPicker", on: boolean) {
+    if (!profile) return;
+    if (key === "copyOnSelect") profile.terminal.copy_on_select = on;
+    else profile.flags = { ...(profile.flags ?? {}), enabled: on };
     prefs = prefsFromProfile(profile);
     persistProfile();
   }
@@ -319,14 +356,21 @@
   let tabsTimer: ReturnType<typeof setTimeout> | undefined;
   $effect(() => {
     if (!tabsReady) return;
-    const w = JSON.parse(JSON.stringify(toSaved(tabs, active)));
+    const w = JSON.parse(JSON.stringify(toSaved(tabs.filter((t) => !t.open?.agentId).map((t) => (t.desktop ? { ...t, open: { kind: t.desktop.kind, nodeId: t.desktop.nodeId, host: t.desktop.host, user: t.desktop.user, port: t.desktop.port } } : t)), active)));
     clearTimeout(tabsTimer);
     tabsTimer = setTimeout(() => tabsSave(w).catch((e) => console.warn("[charon] tabs: save failed", e)), 300);
   });
   async function restoreTabs() {
     try {
       const plan = restorePlan(await tabsSaved(), await listConnections());
-      const opened: Tab[] = plan.tabs.map((t) => ({ id: crypto.randomUUID(), ...t }));
+      const opened: Tab[] = plan.tabs.map((t) => {
+        const o = t.open;
+        if (o.kind === "rdp" || o.kind === "vnc") {
+          const { open: _, ...rest } = t;
+          return { id: crypto.randomUUID(), ...rest, desktop: { kind: o.kind, sid: crypto.randomUUID(), nodeId: o.nodeId, host: o.host, user: o.user, port: o.port } };
+        }
+        return { id: crypto.randomUUID(), ...t, open: { ...o, kind: o.kind } };
+      });
       if (opened.length) {
         tabs = [...opened, ...tabs];
         active = opened[plan.active]?.id ?? active;
@@ -381,6 +425,8 @@
   }
   let askMaster = $state(false);
   let mcpOpen = $state(false);
+  /** MCP server state (Settings → MCP shows it). */
+  let mcpRun = $state<{ running: boolean; port: number | null }>({ running: false, port: null });
   let settingsOpen = $state(false);
   // Docs sidebar view (Ctrl+Shift+D) + the command being typed in the active tab.
   let docsView = $state(false);
@@ -388,6 +434,58 @@
   let docsSession = $state<string | null>(null);
   // MCP approval prompt (exec-approve tier) and the "always for this session" cache is backend-side.
   let approve = $state<McpApprove | null>(null);
+  // Claude Code permission prompts from headless Agent tabs, oldest first (Round 5).
+  let agentAsks = $state<AgentApprove[]>([]);
+  function answerAgent(decision: "approve" | "session" | "deny") {
+    const a = agentAsks[0];
+    if (!a) return;
+    agentAsks = agentAsks.slice(1);
+    mcpAnswer(a.req_id, { decision });
+  }
+  const agentTabTitle = (agent: string) => tabs.find((t) => t.agent?.id === agent)?.title ?? agent.slice(0, 8);
+  // Agents sidebar view (profile agents.enabled).
+  let agentsView = $state(false);
+  const agentsOn = $derived(profile?.agents?.enabled === true);
+  function openAgentHeadless(opts: AgentStartOpts, title: string, sessionId?: string) {
+    const existing = sessionId && tabs.find((t) => t.agent?.mode === "headless" && t.agent.sessionId === sessionId);
+    if (existing) { active = existing.id; return; }
+    const id = crypto.randomUUID();
+    tabs.push({ id, title, agent: { id, mode: "headless", cwd: opts.cwd, sessionId, start: opts } });
+    active = id;
+  }
+  function openAgentWatch(sessionId: string, cwd: string, title: string) {
+    const existing = tabs.find((t) => t.agent?.mode === "watch" && t.agent.sessionId === sessionId);
+    if (existing) { active = existing.id; return; }
+    const id = crypto.randomUUID();
+    tabs.push({ id, title: `watch: ${title}`, agent: { id, mode: "watch", cwd, sessionId } });
+    active = id;
+  }
+  let agentError = $state("");
+  async function openAgentTerminal(opts: AgentStartOpts, title: string) {
+    try {
+      const t = await agentTerminal(opts);
+      const id = crypto.randomUUID();
+      tabs.push({ id, title, open: { kind: "local", cwd: opts.cwd, shell: t.shell, run: t.command, agentId: t.agent_id } });
+      active = id;
+    } catch (e) { agentError = String(e); setTimeout(() => (agentError = ""), 8000); }
+  }
+  function showAgent(liveId: string) {
+    const t = tabs.find((x) => x.agent?.id === liveId || x.open?.agentId === liveId);
+    if (t) active = t.id;
+  }
+  function setAgents(on: boolean, claudePath: string) {
+    if (!profile) return;
+    profile.agents = { ...(profile.agents ?? {}), enabled: on, claude_path: claudePath };
+    if (!on) agentsView = false;
+    persistProfile();
+  }
+  /** An agent asks to control a desktop session (R4-5). */
+  let grant = $state<McpDesktopGrant | null>(null);
+  function answerGrant(decision: "10m" | "1h" | "session" | "deny") {
+    if (!grant) return;
+    mcpAnswer(grant.req_id, { decision });
+    grant = null;
+  }
   // Separate opt-in: let this run_command auto-answer the login user's sudo prompt.
   let allowSudo = $state(false);
 
@@ -423,6 +521,9 @@
       if (e.window === appWindow.label || !broadcasting || e.from !== bc.source) return;
       fanLocal(e.from, e);
     });
+    await onBcAlt((e) => { bcAlt[e.tab] = e.on; });
+    // A new window learns which tabs have a full-screen program open from each window.
+    await onBcHello(() => { for (const t of tabs) if (bcAlt[t.id]) bcAltPublish({ tab: t.id, on: true }).catch(() => {}); });
     if (isMain) await onBcHello(() => publish({}));
     else bcHello().catch(() => {});
     // Tabs arriving from other windows; a new tab window starts with the one it was made for.
@@ -436,7 +537,7 @@
         leaving = true;
         if (popout) {
           e.preventDefault();
-          for (const t of tabs.filter((x) => x.open)) await moveTab(t.id, "main");
+          for (const t of tabs.filter((x) => x.open || x.desktop)) await moveTab(t.id, "main");
           windowCloseSelf().catch(() => {});
         } else if (tabs.some((t) => bc.selected.has(t.id))) {
           publish({ selected: new Set([...bc.selected].filter((id) => !tabs.some((t) => t.id === id))) });
@@ -454,6 +555,13 @@
     await onEditorOpenReq((r) => { openFromUi(r.path, r.fs, r.origin, r.via); getCurrentWindow().setFocus().catch(() => {}); });
     // MCP: exec-approval prompts, and open-in-editor requests from an agent.
     await onMcpApprove((p) => { approve = p; allowSudo = false; });
+    await onMcpDesktopGrant((p) => { grant = p; });
+    await onAgentApprove((p) => { agentAsks = [...agentAsks, p]; });
+    await onAgentApproveDone((id) => { agentAsks = agentAsks.filter((a) => a.req_id !== id); });
+    await onMcpRunning((r) => (mcpRun = r));
+    // Live MCP activity for every tab here (activity bar, tab dot, status-bar log).
+    await startMcpLive();
+    mcpStatus().then((st) => (mcpRun = { running: st.running, port: st.port })).catch(() => {});
     await onMcpOpenEditor(async (p) => {
       try {
         // Agent opens never escalate on their own (no silent root-shell fallback) and
@@ -469,6 +577,11 @@
 
   function openNode(n: Node, effColor?: string, font?: SessionFont) {
     const id = crypto.randomUUID();
+    if (isDesktopKind(n.kind)) {
+      tabs.push({ id, title: n.name, color: effColor ?? n.settings.color, desktop: { kind: n.kind, sid: crypto.randomUUID(), nodeId: n.id } });
+      active = id;
+      return;
+    }
     const kind = n.kind === "local" || n.kind === "serial" ? n.kind : "ssh";
     tabs.push({ id, title: n.name, color: effColor ?? n.settings.color, font, open: { kind, nodeId: n.id } });
     active = id;
@@ -478,11 +591,16 @@
     tabs.push({ id, title: "local", open: { kind: "local", admin } });
     active = id;
   }
-  function quickConnect(target: string) {
+  /** `user@host[:port]`, optionally followed by ssh's -L/-R/-D forwards. Returns what's wrong, if anything. */
+  async function quickConnect(line: string): Promise<string | void> {
+    let target = line.trim(), forwards: Forward[] | undefined;
+    if (/\s/.test(target)) {
+      try { ({ target, forwards } = await forwardsParseQuick(target)); } catch (e) { return String(e); }
+    }
     const m = target.match(/^(?:([^@]+)@)?([^:]+)(?::(\d+))?$/);
-    if (!m) return;
+    if (!m) return `${target}: expected user@host[:port]`;
     const id = crypto.randomUUID();
-    tabs.push({ id, title: target, open: { kind: "ssh", user: m[1], host: m[2], port: m[3] ? +m[3] : undefined } });
+    tabs.push({ id, title: target, open: { kind: "ssh", user: m[1], host: m[2], port: m[3] ? +m[3] : undefined, forwards: forwards?.length ? forwards : undefined } });
     active = id;
   }
   function onWindowKey(e: KeyboardEvent) {
@@ -495,6 +613,8 @@
   }
   /** `moved` = the tab went to another window: it stays ticked there. */
   function dropTab(id: string, moved = false) {
+    const gone = tabs.find((t) => t.id === id);
+    if (!moved && gone?.open?.agentId) agentTerminalClosed(gone.open.agentId).catch(() => {});
     tabs = tabs.filter((t) => t.id !== id);
     if (!moved && bc.selected.has(id)) toggleSelected(id, false);
     if (active === id) active = tabs.at(-1)?.id ?? null;
@@ -511,7 +631,7 @@
   let swallowClick = false;
   let moveError = $state("");
   let tabMenu = $state<{ x: number; y: number; id: string } | null>(null);
-  const canMove = (t: Tab) => !!t.open;
+  const canMove = (t: Tab) => !!(t.open || t.desktop);
   function tabRects(): { id: string; left: number; right: number }[] {
     return [...(tabsEl?.querySelectorAll<HTMLElement>("[data-tab]") ?? [])].map((el) => {
       const r = el.getBoundingClientRect();
@@ -553,14 +673,14 @@
    *  window, else a new one there), "new" = a new window, "main" = the main window. */
   async function moveTab(id: string, where: "drop" | "new" | "main") {
     const t = tabs.find((x) => x.id === id);
-    const term = terms[id];
-    if (!t || !t.open || !term) return;
+    const term = pane(id);
+    if (!t || !(t.open || t.desktop) || !term) return;
     moveError = "";
-    let snap: TabSnapshot;
+    let snap: TabSnapshot | undefined;
     try { snap = await term.detach(); }
     catch (e) { moveError = String(e instanceof Error ? e.message : e); setTimeout(() => (moveError = ""), 4000); return; }
     // Its pre-Split Files state goes with it (the pane arrives collapsed).
-    const token = await tabStash(JSON.stringify({ id: t.id, title: t.title, color: t.color, font: t.font, open: t.open, adopt: snap, filesBefore: splitSaved[t.id] } satisfies Tab));
+    const token = await tabStash(JSON.stringify({ id: t.id, title: t.title, color: t.color, font: t.font, open: t.open, desktop: t.desktop, adopt: snap, filesBefore: splitSaved[t.id] } satisfies Tab));
     delete splitSaved[t.id];
     try {
       const tgt = await tabDropTarget(appWindow.label);
@@ -611,6 +731,7 @@
     return [
       { label: "Move to new window", action: () => moveTab(id, "new"), disabled: !movable || (!isMain && tabs.length === 1) },
       ...(isMain ? [] : [{ label: "Move to main window", action: () => moveTab(id, "main"), disabled: !movable }]),
+      ...(t && !t.editor && !t.popped && (t.desktop || t.open) ? [{ label: "Reconnect", action: () => (desks[id] ?? terms[id])?.reconnect() }] : []),
       { separator: true, label: "" },
       { label: "Close tab", action: () => closeTab(id) },
     ];
@@ -621,7 +742,8 @@
 <div class="shell" class:detached={!isMain} style:--sidebar="{sidebarWidth}px">
   {#if isMain}
     <Sidebar onopen={openNode} onbroadcast={broadcastFolder} onquick={quickConnect} onlocal={openLocal} oneditor={newInEditor} onmcp={() => (mcpOpen = true)} onsettings={() => (settingsOpen = true)}
-      bind:docsView {docsCommand} {docsSession} {vault} onunlock={() => (askMaster = true)} />
+      bind:docsView {docsCommand} {docsSession} {vault} onunlock={() => (askMaster = true)}
+      {agentsOn} bind:agentsView onagentheadless={openAgentHeadless} onagentwatch={openAgentWatch} onagentterminal={openAgentTerminal} onagentshow={showAgent} />
     <div class="splitter" role="separator" aria-orientation="vertical" aria-label="Resize sidebar" onpointerdown={startDrag}></div>
   {/if}
   <main>
@@ -633,27 +755,34 @@
           class:popped={!!t.popped}
           data-tab={t.id} style:--tab-color={t.color ?? "var(--accent)"}
           oncontextmenu={(e) => { e.preventDefault(); tabMenu = { x: e.clientX, y: e.clientY, id: t.id }; }}>
-          {#if isTermTab(t) || t.popped}
+          {#if isPaneTab(t) || t.popped}
             <input type="checkbox" class="bc-check" checked={bc.selected.has(t.id)} aria-label="Broadcast to {t.title}"
-              title="Include this tab in broadcast input (Ctrl+Shift+B toggles broadcasting)"
+              title={t.desktop ? "Show this desktop in Split (desktops never receive broadcast input)" : "Include this tab in broadcast input (Ctrl+Shift+B toggles broadcasting)"}
               onchange={(e) => toggleSelected(t.id, e.currentTarget.checked)} />
           {/if}
           <button type="button" class="tab-main" role="tab" aria-selected={active === t.id}
             title={canMove(t) ? "Drag to reorder; drag out of the window to open it in its own window" : undefined}
             onpointerdown={(e) => tabDown(e, t.id)} onpointermove={tabMove} onpointerup={tabUp} onpointercancel={() => (drag = null)}
-            onclick={() => { if (swallowClick) return; if (t.popped) { focusWindow(t.popped).catch(() => {}); return; } active = t.id; if (gridActive) terms[t.id]?.focusTerm(); }}>
-            <span class="dot"></span>{t.title}{#if t.editor && editorDirty}<span class="unsaved">•</span>{/if}{#if t.open?.admin}<span class="badge">admin</span>{/if}{#if t.popped}<span class="pop-badge" title="Shown in the Split window">⧉</span>{/if}
+            onclick={() => { if (swallowClick) return; if (t.popped) { focusWindow(t.popped).catch(() => {}); return; } active = t.id; if (gridActive) pane(t.id)?.focusTerm(); }}>
+            <span class="dot"></span>{t.title}{#if mcpBusy(activityOf(sessionOfTab[t.id]))}<span class="mcpdot" role="status" title="An MCP call is running on this tab"></span>{/if}{#if t.desktop}<span class="kbadge">{t.desktop.kind}</span>{/if}{#if t.agent || t.open?.agentId}<span class="kbadge">claude</span>{/if}{#if t.editor && editorDirty}<span class="unsaved">•</span>{/if}{#if t.open?.admin}<span class="badge">admin</span>{/if}{#if t.popped}<span class="pop-badge" title="Shown in the Split window">⧉</span>{/if}
           </button>
           {#if !t.popped}<button type="button" class="x" aria-label="Close tab" onclick={() => closeTab(t.id)}>×</button>{/if}
         </div>
       {/each}
       {#if moveError}<span class="move-error">{moveError}</span>{/if}
+      {#if agentError}<span class="move-error">{agentError}</span>{/if}
       {#if bcHint}<span class="bc-hint">{bcHint}</span>{/if}
+      {#if broadcasting && altTargets > 0}
+        <span class="bc-alt" role="alert" title="Keys meant for a shell go into the editor or pager there; replies and timing differ per session">
+          vim / full-screen app open in {altTargets} {altTargets === 1 ? "target" : "targets"} — broadcast input may corrupt it
+          <button type="button" onclick={() => setBroadcast(false)} title="Stop broadcasting; the ticks stay, Broadcast (Ctrl+Shift+B) resumes">Pause</button>
+        </span>
+      {/if}
       {#if bc.selected.size > 0 || bc.on || popout}
         <button type="button" class="bc-toggle" class:on={broadcasting} onclick={() => setBroadcast(!bc.on)}
           title="Send what is typed or pasted in the source tab (the one with the keyboard) to every ticked tab, in any window (Ctrl+Shift+B)">{broadcasting ? `Broadcasting → ${bcCount}` : "Broadcast"}</button>
         {#if !popout}
-          <button type="button" class="grid-toggle" class:on={gridActive} disabled={!gridOn && tabs.filter((t) => isTermTab(t) && (bc.selected.has(t.id) || t.id === active)).length < 2}
+          <button type="button" class="grid-toggle" class:on={gridActive} disabled={!gridOn && tabs.filter((t) => isPaneTab(t) && (bc.selected.has(t.id) || t.id === active)).length < 2}
             onclick={() => setGrid(!gridOn)} title="Show the active tab and the ticked ones side by side">Split</button>
           {#if isMain && gridActive}
             <button type="button" class="pop-out" onclick={popOut} title="Open the Split panes in a window of their own (closing it brings them back)">⧉</button>
@@ -687,9 +816,14 @@
               <p><button type="button" onclick={() => focusWindow(t.popped!).catch(() => {})}>Show it</button></p></div>
           {:else if t.editor}
             <EditorPane bind:this={editorPane} onsend={sendToSession} ondirty={(d) => (editorDirty = d)} />
+          {:else if t.agent}
+            <AgentPane open={t.agent} active={shown(t.id)} onsession={(sid) => { if (t.agent) t.agent.sessionId = sid; }} />
+          {:else if t.desktop}
+            <DesktopPane bind:this={desks[t.id]} open={t.desktop} title={t.title} color={t.color} active={shown(t.id)}
+              onsession={(sid) => (sessionOfTab[t.id] = sid)} onabort={() => closeTab(t.id)} />
           {:else if t.open}
             <Terminal bind:this={terms[t.id]} open={t.open} adopt={t.adopt} color={t.color} font={t.font} {prefs} active={shown(t.id)}
-              broadcast={bcRole(t.id)} onfan={(e) => onFan(t.id, e)} onsession={(sid) => (sessionOfTab[t.id] = sid)} os={info?.os} osUser={info?.user} onfontsize={setFontSize} ontimestamps={setTimestamps} onclosed={() => { if (bc.selected.has(t.id)) { toggleSelected(t.id, false); flashHint(`Broadcast: ${t.title} closed, unticked`); } }} onabort={() => closeTab(t.id)}
+              broadcast={bcRole(t.id)} onfan={(e) => onFan(t.id, e)} onsession={(sid) => (sessionOfTab[t.id] = sid)} onalt={(on) => setAlt(t.id, on)} os={info?.os} osUser={info?.user} onfontsize={setFontSize} ontimestamps={setTimestamps} onpref={setPref} onclosed={() => { if (bc.selected.has(t.id)) { toggleSelected(t.id, false); flashHint(`Broadcast: ${t.title} closed, unticked`); } }} onabort={() => closeTab(t.id)}
               onopenfile={openFromUi} onfiles={(o) => (filesOpen[t.id] = o)} onfileslayout={setFilesLayout}
               oncommand={(cmd, sess) => { if (isMain && active === t.id) { docsCommand = cmd; docsSession = sess; } }} />
           {/if}
@@ -718,10 +852,48 @@
   <SettingsPanel theme={(profile.appearance.theme || "charon-dark") as ThemePref} font={profile.appearance.font} fontSize={profile.appearance.font_size}
     renderer={prefs.rendererSetting} trace={profile.terminal.trace_output === true} restoreTabs={profile.ui.restore_tabs !== false}
     os={info?.os} linuxRepaint={(profile.terminal.linux_repaint || "off") as LinuxRepaint} onlinuxrepaint={setLinuxRepaint}
-    ontheme={setTheme} onfont={setFont} onrenderer={setRenderer} ontrace={setTrace} onrestoretabs={setRestoreTabs} onclose={() => (settingsOpen = false)} />
+    ontheme={setTheme} onfont={setFont} onrenderer={setRenderer} ontrace={setTrace} onrestoretabs={setRestoreTabs} onclose={() => (settingsOpen = false)}
+    copyOnSelect={prefs.copyOnSelect} flagPicker={prefs.flagPicker} onpref={setPref}
+    agentsOn={profile.agents?.enabled === true} claudePath={profile.agents?.claude_path ?? ""} onagents={setAgents} />
 {/if}
 {#if mcpOpen}
-  <McpPanel localTier={profile?.local?.mcp_tier ?? "read"} onlocaltier={setLocalMcpTier} onclose={() => (mcpOpen = false)} />
+  <McpPanel localTier={profile?.local?.mcp_tier ?? "read"} onlocaltier={setLocalMcpTier}
+    onclose={() => (mcpOpen = false)} />
+{/if}
+{#if grant}
+  <div class="backdrop" role="presentation">
+    <div class="approve">
+      <h3>Allow an MCP agent to control this desktop?</h3>
+      <p class="who"><span class="mono">{grant.title ?? grant.session.slice(0, 8)}</span>{#if grant.host} · <span class="mono">{grant.host}</span>{/if}</p>
+      <p class="who">While allowed it can move the pointer, click, scroll, type and press keys there. The tab shows a red AGENT CONTROL bar with Revoke; closing the tab ends it too. Ctrl+Alt+Del, Win+L, Alt+F4 and power keys still ask each time.</p>
+      <div class="row">
+        <button type="button" onclick={() => answerGrant("deny")}>Deny</button>
+        <button type="button" onclick={() => answerGrant("10m")}>10 min</button>
+        <button type="button" onclick={() => answerGrant("1h")}>1 hour</button>
+        <button type="button" class="primary" onclick={() => answerGrant("session")}>This session</button>
+      </div>
+    </div>
+  </div>
+{/if}
+{#if agentAsks.length && !approve && !grant}
+  {@const a = agentAsks[0]}
+  {@const t = tabs.find((x) => x.agent?.id === a.agent)}
+  <div class="backdrop" role="presentation">
+    <div class="approve">
+      <h3>Claude Code wants to use {a.tool}</h3>
+      <p class="who">Agent tab <span class="mono">{agentTabTitle(a.agent)}</span>{#if a.cwd} · <span class="mono">{a.cwd}</span>{/if}{#if agentAsks.length > 1} · {agentAsks.length - 1} more waiting{/if}</p>
+      {#if a.description && a.description !== a.subject}<p class="who">{a.description}</p>{/if}
+      <pre class="cmd">{a.subject}</pre>
+      {#if a.offer}<p class="who">For this session: <span class="mono">{a.offer.patterns.join(", ")}</span></p>
+      {:else if a.no_offer}<p class="who">No session allow: {a.no_offer}</p>{/if}
+      {#if relaxedText(t?.agent?.start?.permission_mode)}<p class="who">{relaxedText(t?.agent?.start?.permission_mode)}</p>{/if}
+      <div class="row">
+        <button type="button" onclick={() => answerAgent("deny")}>Deny</button>
+        {#if a.offer}<button type="button" onclick={() => answerAgent("session")} title="Approve, and allow {a.offer.patterns.join(', ')} without asking until the session ends (revoke it in the Agent tab)">Allow {a.offer.label} for this session</button>{/if}
+        <button type="button" class="primary" onclick={() => answerAgent("approve")}>Approve</button>
+      </div>
+    </div>
+  </div>
 {/if}
 {#if approve}
   <div class="backdrop" role="presentation">
@@ -739,7 +911,7 @@
         </ul>
         <p class="who">Approve applies to the {asked} session{asked === 1 ? "" : "s"} marked "needs your approval"; Deny runs none of them.</p>
       {:else}
-        <h3>MCP wants to run a command</h3>
+        <h3>{approve.once ? "MCP wants to press a key combo that always asks" : "MCP wants to run a command"}</h3>
         <p class="who">tool <span class="mono">{approve.tool}</span> · session <span class="mono">{approve.session.slice(0, 8)}</span></p>
         <pre class="cmd">{approve.command}</pre>
       {/if}
@@ -750,7 +922,7 @@
       {/if}
       <div class="row">
         <button type="button" onclick={() => { mcpAnswer(approve!.req_id, { decision: "deny" }); approve = null; }}>Deny</button>
-        <button type="button" onclick={() => { mcpAnswer(approve!.req_id, { decision: "always", allow_sudo: allowSudo }); approve = null; }}>Always for this session</button>
+        {#if !approve.once}<button type="button" onclick={() => { mcpAnswer(approve!.req_id, { decision: "always", allow_sudo: allowSudo }); approve = null; }}>Always for this session</button>{/if}
         <button type="button" class="primary" onclick={() => { mcpAnswer(approve!.req_id, { decision: "approve", allow_sudo: allowSudo }); approve = null; }}>Approve</button>
       </div>
     </div>
@@ -778,6 +950,9 @@
   .tab .x:hover { opacity: 1; color: var(--danger); }
   .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--tab-color); }
   .unsaved { color: var(--warn); margin-left: -2px; }
+  .mcpdot { width: 8px; height: 8px; border-radius: 50%; background: var(--mcp); margin-left: 6px; flex: none; animation: mcppulse 1s ease-in-out infinite; }
+  @keyframes mcppulse { 50% { transform: scale(.6); opacity: .5; } }
+  .kbadge { font-family: var(--font-mono); font-size: 9px; text-transform: uppercase; color: var(--fg-dim); border: 1px solid var(--line); border-radius: 3px; padding: 0 3px; margin-left: 5px; }
   .badge { font-size: 10px; font-weight: 600; letter-spacing: .03em; color: #fff; background: var(--danger); border-radius: 3px; padding: 0 4px; }
   .panes { flex: 1; position: relative; min-height: 0; }
   .pane { position: absolute; inset: 0; }
@@ -797,6 +972,9 @@
   .bc-toggle.on { border-color: var(--warn); background: var(--warn); color: var(--bg); font-weight: 700; }
   .grid-toggle.on { border-color: var(--accent); color: var(--fg); }
   .bc-toggle ~ .files-toggle { margin-left: 0; }
+  .bc-alt { display: inline-flex; align-items: center; gap: 6px; color: var(--bg); background: var(--warn); font-size: 12px; font-weight: 600;
+    padding: 1px 4px 1px 8px; border-radius: 3px; white-space: nowrap; margin: 0 6px; }
+  .bc-alt button { font-size: 11px; padding: 0 8px; }
   .bc-hint { color: var(--warn); font-size: 12px; padding: 0 8px; white-space: nowrap; }
   .empty { height: 100%; display: grid; place-content: center; text-align: center; color: var(--fg-dim); }
   .meta { font-size: 12px; }

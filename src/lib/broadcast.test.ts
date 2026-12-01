@@ -129,6 +129,16 @@ test("routing is by origin: keys and picker inserts fan out, paste echo and repl
   assert.ok(!fansOut("", false));
 });
 
+test("whitelist: only what xterm marks as the user's fans out, whatever it looks like", () => {
+  assert.ok(fansOut("e", false, true));
+  assert.ok(fansOut("[A", false, true));
+  // Not the user's: stays with its own session even if it looks like plain text or keys.
+  for (const d of ["e", "[A", "[?2004;2$y", "P1$r0m\\", "0c"]) assert.ok(!fansOut(d, false, false), JSON.stringify(d));
+  // The user's, but a mouse report (a position on this screen) or a paste echo: still not.
+  assert.ok(!fansOut("[<0;3;4M", false, true));
+  assert.ok(!fansOut("x", true, true));
+});
+
 test("ordered writer: in order per session, joined while one is in flight, a failure doesn't stall", async () => {
   const calls: string[] = [];
   let fail = true;

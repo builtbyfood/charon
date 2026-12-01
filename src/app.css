@@ -19,6 +19,8 @@
   --shadow: #00000088;
   --term-bg: #101215;
   --muted: #5a6275;
+  --mcp: #9d7dff;
+  --on-mcp: #0b0620;
   --font-ui: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif;
   --font-mono: "JetBrains Mono", "Cascadia Code", "Fira Code", Consolas, monospace;
 }

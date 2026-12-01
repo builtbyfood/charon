@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { flagsFromHelp, flagsFromTldr, mergeFlags, matchFlags, flagAccept, runFlagAccept, PickerGate, isSingleKeypress, type Flag } from "./flags.ts";
+import { flagsFromHelp, flagsFromTldr, mergeFlags, matchFlags, flagAccept, runFlagAccept, PickerGate, isSingleKeypress, isHistoryKey, isTypingKey, type Flag } from "./flags.ts";
 import { cmdContext } from "./cmdline.ts";
 
 test("flagsFromHelp parses common --help layouts", () => {
@@ -223,6 +223,34 @@ test("cancelled paste lifts suppression; the gate ignores the paste's own echo",
   assert.equal(g.blocked(), null);          // …until the user types
   g.input("bulk text from an IME");
   assert.equal(g.blocked(), "bulk");
+});
+
+test("history recall never opens the picker, and Up/Down then belong to the shell", () => {
+  const g = new PickerGate();
+  for (const c of "df -h") g.input(c);
+  assert.equal(g.blocked(), null);           // typed: may open
+  assert.equal(g.typed(), true);
+  g.input("\r");
+  g.input("\x1b[A");                          // Up: the shell redraws "df -h"
+  assert.equal(g.blocked(), "history");
+  assert.equal(g.typed(), false);
+  g.input("\x1bOA");                          // held Up in application cursor mode
+  assert.equal(g.blocked(), "history");
+  g.input("\x1b[C");                          // moving along the recalled line
+  assert.equal(g.blocked(), "nav");
+  g.input("\x7f");                            // editing the flag is typing
+  assert.equal(g.blocked(), null);
+  g.input("\x10");                            // Ctrl+P
+  assert.equal(g.blocked(), "history");
+  g.input(" ");
+  assert.equal(g.blocked(), null);
+});
+
+test("history and typing keys", () => {
+  for (const k of ["\x1b[A", "\x1b[B", "\x1bOA", "\x1bOB", "\x1b[5~", "\x1b[6~", "\x10", "\x0e"]) assert.ok(isHistoryKey(k), JSON.stringify(k));
+  for (const k of ["\x1b[C", "\x1b[1;5A", "a", "\r"]) assert.ok(!isHistoryKey(k), JSON.stringify(k));
+  for (const k of ["a", "-", " ", "\x7f", "\b", "é"]) assert.ok(isTypingKey(k), JSON.stringify(k));
+  for (const k of ["\r", "\t", "\x1b", "\x03", "\x1b[D"]) assert.ok(!isTypingKey(k), JSON.stringify(k));
 });
 
 test("isSingleKeypress", () => {

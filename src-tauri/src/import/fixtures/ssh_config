@@ -11,6 +11,11 @@ Host web web-alt
 Host bastion
   HostName bastion.example.com
   User ops
+  LocalForward 8443 morpheus:443
+  LocalForward *:5432 db.internal:5432
+  RemoteForward 2222 localhost:22
+  RemoteForward 1081
+  DynamicForward 1080
 
 Host *.internal
     User nobody

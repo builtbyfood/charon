@@ -10,6 +10,8 @@
 //! run_command / sftp_put pop an in-app approval; `trusted` = no prompt. Every
 //! call is appended to `data/mcp.log`.
 
+pub mod desktop;
+pub mod forwards;
 pub mod http;
 pub mod rpc;
 pub mod stdio;
@@ -61,6 +63,10 @@ pub enum ToolKind {
     File,
     /// run_command / sftp_put — prompts at exec-approve, allowed at trusted.
     Exec,
+    /// desktop_click/type/key… — at exec-approve the first call asks for a
+    /// time-limited grant on that session (`desktop::Grants`), at trusted it is
+    /// granted on first use; never at read.
+    Control,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,6 +83,7 @@ pub fn gate(kind: ToolKind, tier: Tier) -> Decision {
         (_, Tier::Trusted) => Decision::Allow,
         (ToolKind::File, Tier::ExecApprove) => Decision::Allow,
         (ToolKind::Exec, Tier::ExecApprove) => Decision::NeedApproval,
+        (ToolKind::Control, Tier::ExecApprove) => Decision::NeedApproval,
         (_, Tier::Read) => Decision::Deny,
     }
 }
@@ -95,6 +102,13 @@ pub struct McpState {
     always: Mutex<HashSet<String>>,
     /// Sessions with an MCP command in flight (per-session run_command lock).
     busy: std::sync::Mutex<HashSet<String>>,
+    /// Desktop sessions an agent may drive right now (R4-5).
+    pub desktop: crate::desktop::Grants,
+    /// Desktop sessions whose grant dialog is open (desktop_info `approval_pending`).
+    pub desktop_pending: crate::desktop::Pending,
+    /// The `clientInfo.name` of the last client that sent `initialize` (shown on the
+    /// activity bar). One token serves every client, so this is the latest, not per call.
+    pub client: std::sync::Mutex<Option<String>>,
 }
 
 impl Default for McpState {
@@ -107,6 +121,9 @@ impl Default for McpState {
             pending: Mutex::new(HashMap::new()),
             always: Mutex::new(HashSet::new()),
             busy: std::sync::Mutex::new(HashSet::new()),
+            desktop: Default::default(),
+            desktop_pending: Default::default(),
+            client: std::sync::Mutex::new(None),
         }
     }
 }
@@ -237,7 +254,40 @@ pub async fn log_call(
         subject: subject.map(clip),
         error: error.map(clip),
     };
-    if let Ok(mut s) = serde_json::to_string(&line) {
+    announce_done(state, &line);
+    append_log(state, &line).await;
+}
+
+/// One line in data/mcp.log for a Claude Code permission prompt Charon put to
+/// the user (Round 5): tool `agent:<Tool>`, the agent's id as the session, tier
+/// `agent`, and what it wanted to run or touch as the subject.
+pub async fn log_agent(
+    state: &AppState,
+    tool: &str,
+    agent: &str,
+    decision: &str,
+    ok: bool,
+    duration_ms: u128,
+    subject: &str,
+) {
+    let tool = format!("agent:{tool}");
+    let line = LogLine {
+        ts: now_iso(),
+        tool: &tool,
+        session: Some(agent),
+        tier: "agent",
+        decision,
+        ok,
+        exit_code: None,
+        duration_ms,
+        subject: Some(clip(subject)),
+        error: None,
+    };
+    append_log(state, &line).await;
+}
+
+async fn append_log(state: &AppState, line: &LogLine<'_>) {
+    if let Ok(mut s) = serde_json::to_string(line) {
         s.push('\n');
         let path = state.paths.data_dir.join("mcp.log");
         use tokio::io::AsyncWriteExt;
@@ -250,6 +300,67 @@ pub async fn log_call(
             let _ = f.write_all(s.as_bytes()).await;
         }
     }
+}
+
+/// Live activity for the per-tab activity bar (`mcp:call`): "start" when a tool call
+/// arrives, "done" with its log line when it finishes (one per session for a
+/// multi-session run_command). Carries only what data/mcp.log records.
+pub const CALL_EVENT: &str = "mcp:call";
+
+fn announce_done(state: &AppState, line: &LogLine) {
+    use tauri::Emitter;
+    if let Ok(mut v) = serde_json::to_value(line) {
+        v["phase"] = "done".into();
+        let _ = state.sessions.app().emit(CALL_EVENT, v);
+    }
+}
+
+/// The sessions a tool call names: `session`, or `sessions: [...]` (run_command).
+pub fn call_sessions(args: &serde_json::Value) -> Vec<String> {
+    let mut out: Vec<String> = args
+        .get("sessions")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|s| s.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(s) = args.get("session").and_then(|v| v.as_str()) {
+        out.retain(|o| o != s);
+        out.insert(0, s.to_string());
+    }
+    out
+}
+
+/// A tool call has arrived: tell the activity bars of the sessions it names.
+pub fn announce_start(
+    app: &tauri::AppHandle,
+    client: Option<&str>,
+    tool: &str,
+    args: &serde_json::Value,
+) {
+    use tauri::Emitter;
+    let _ = app.emit(
+        CALL_EVENT,
+        serde_json::json!({
+            "phase": "start",
+            "ts": now_iso(),
+            "tool": tool,
+            "client": client,
+            "sessions": call_sessions(args),
+            "subject": tools::subject(tool, args).as_deref().map(clip),
+        }),
+    );
+}
+
+/// The server started or stopped (`mcp:running`), so overlays can show or hide.
+pub fn announce_running(app: &tauri::AppHandle, running: bool, port: Option<u16>) {
+    use tauri::Emitter;
+    let _ = app.emit(
+        "mcp:running",
+        serde_json::json!({ "running": running, "port": port }),
+    );
 }
 
 fn now_iso() -> String {
@@ -286,6 +397,7 @@ pub async fn start(app: &tauri::AppHandle, state: &AppState, port: u16) -> anyho
     if let Err(e) = write_private(&ep_path, &serde_json::to_vec(&ep).unwrap_or_default()) {
         tracing::warn!("mcp endpoint file: {e:#}");
     }
+    announce_running(app, true, Some(bound));
     tracing::info!(port = bound, "mcp server started");
     Ok(bound)
 }
@@ -298,6 +410,7 @@ pub async fn stop(state: &AppState) {
     state.mcp.running.store(false, Ordering::SeqCst);
     *state.mcp.port.lock().await = None;
     let _ = tokio::fs::remove_file(endpoint_path(state)).await;
+    announce_running(state.sessions.app(), false, None);
     tracing::info!("mcp server stopped");
 }
 
@@ -305,7 +418,7 @@ pub async fn stop(state: &AppState) {
 /// anything is written: mode 0600 on Unix (also on a file left from an earlier
 /// run); on Windows the inherited ACL is replaced by one granting the user alone
 /// (a portable data dir beside the exe may be readable by others).
-fn write_private(path: &std::path::Path, bytes: &[u8]) -> anyhow::Result<()> {
+pub(crate) fn write_private(path: &std::path::Path, bytes: &[u8]) -> anyhow::Result<()> {
     use std::io::Write;
     #[cfg(unix)]
     {
@@ -382,6 +495,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn call_sessions_lists_session_then_sessions() {
+        use serde_json::json;
+        assert_eq!(call_sessions(&json!({ "session": "a" })), vec!["a"]);
+        assert_eq!(
+            call_sessions(&json!({ "session": "a", "sessions": ["b", "a"] })),
+            vec!["a", "b"]
+        );
+        assert!(call_sessions(&json!({})).is_empty());
+    }
+
+    #[test]
     fn tier_gate() {
         // read tier: only Read tools.
         assert_eq!(gate(ToolKind::Read, Tier::Read), Decision::Allow);
@@ -396,6 +520,13 @@ mod tests {
         );
         // trusted: everything, no prompt.
         assert_eq!(gate(ToolKind::Exec, Tier::Trusted), Decision::Allow);
+        // desktop control: never at read, a grant at exec-approve, free at trusted.
+        assert_eq!(gate(ToolKind::Control, Tier::Read), Decision::Deny);
+        assert_eq!(
+            gate(ToolKind::Control, Tier::ExecApprove),
+            Decision::NeedApproval
+        );
+        assert_eq!(gate(ToolKind::Control, Tier::Trusted), Decision::Allow);
     }
 
     #[test]

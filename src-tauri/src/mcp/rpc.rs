@@ -70,6 +70,29 @@ pub fn tool_error(message: &str) -> Value {
     json!({ "content": [{ "type": "text", "text": message }], "isError": true })
 }
 
+/// `initialize` params → the client's name ("claude-code"), with its version when
+/// given; trimmed and clipped, since the bar shows it.
+pub fn client_name(params: &Value) -> Option<String> {
+    let info = params.get("clientInfo")?;
+    let name = info.get("name")?.as_str()?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let mut s: String = name.chars().filter(|c| !c.is_control()).take(40).collect();
+    if let Some(v) = info.get("version").and_then(|v| v.as_str()) {
+        let v: String = v
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(16)
+            .collect();
+        if !v.is_empty() {
+            s = format!("{s} {v}");
+        }
+    }
+    Some(s)
+}
+
 /// Server identity + capabilities for `initialize`.
 pub fn initialize_result() -> Value {
     json!({
@@ -82,6 +105,18 @@ pub fn initialize_result() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_name_from_initialize() {
+        let p = json!({ "clientInfo": { "name": "claude-code", "version": "2.1.0" } });
+        assert_eq!(client_name(&p).as_deref(), Some("claude-code 2.1.0"));
+        assert_eq!(
+            client_name(&json!({ "clientInfo": { "name": " x\u{1b}y " } })).as_deref(),
+            Some("xy")
+        );
+        assert_eq!(client_name(&json!({ "clientInfo": { "name": "" } })), None);
+        assert_eq!(client_name(&json!({})), None);
+    }
 
     #[test]
     fn tool_text_stringifies_json_but_passes_strings() {

@@ -34,7 +34,7 @@ test("explicit values survive a round trip", () => {
   };
   const r = settingsFromForm(formFromSettings(s), "ssh");
   assert.ok(r.ok);
-  assert.deepEqual(r.settings, { ...s, shell: undefined, cwd: undefined, serial: undefined, mcp_sudo: undefined, remote_shell: undefined });
+  assert.deepEqual(r.settings, { ...s, shell: undefined, cwd: undefined, serial: undefined, mcp_sudo: undefined, remote_shell: undefined, desktop: undefined });
   const on = settingsFromForm(formFromSettings({ shell_integration: true }), "folder");
   assert.ok(on.ok); assert.equal(on.settings.shell_integration, true);
 });
@@ -78,4 +78,60 @@ test("terminal font: inherits when blank, round-trips when set", () => {
   assert.equal(formFromSettings({ font: "Hack", font_size: 15 }).fontSize, 15);
   const bad = settingsFromForm({ ...formFromSettings({}), fontSize: 99 }, "ssh");
   assert.ok(bad.ok); assert.equal(bad.settings.font_size, undefined);
+});
+
+test("desktop nodes: host, domain, resize; shell-only fields dropped", () => {
+  const f = { ...formFromSettings({}), host: "win11", domain: "CORP", resize: "dynamic" as const, startup: "ls", shellInt: "true" as const, font: "Hack" };
+  const r = settingsFromForm(f, "rdp");
+  assert.ok(r.ok);
+  if (!r.ok) return;
+  assert.equal(r.settings.host, "win11");
+  assert.deepEqual(r.settings.desktop, { domain: "CORP", resize: "dynamic", width: undefined, height: undefined, view_only: undefined, drives: undefined });
+  assert.equal(r.settings.startup, undefined);
+  assert.equal(r.settings.shell_integration, undefined);
+  assert.equal(r.settings.font, undefined);
+});
+
+test("desktop size is checked; fixed needs both; VNC view-only round-trips; no desktop block when blank", () => {
+  const base = formFromSettings({});
+  const bad = settingsFromForm({ ...base, host: "h", width: "99" }, "rdp");
+  assert.equal(bad.ok, false);
+  const fixed = settingsFromForm({ ...base, host: "h", resize: "fixed", width: "1280" }, "rdp");
+  assert.equal(fixed.ok, false);
+  const vnc = settingsFromForm({ ...base, host: "h", viewOnly: "true", domain: "ignored" }, "vnc");
+  assert.ok(vnc.ok);
+  if (vnc.ok) {
+    assert.deepEqual(vnc.settings.desktop, { domain: undefined, resize: undefined, width: undefined, height: undefined, view_only: true, drives: undefined });
+    assert.equal(formFromSettings(vnc.settings).viewOnly, "true");
+  }
+  const blank = settingsFromForm({ ...base, host: "h" }, "rdp");
+  assert.ok(blank.ok && blank.settings.desktop === undefined);
+  const ssh = settingsFromForm({ ...base, host: "h", domain: "CORP" }, "ssh");
+  assert.ok(ssh.ok && ssh.settings.desktop === undefined, "ssh hosts carry no desktop block");
+});
+
+test("RDP shared folders: inherit, set, none, checked", () => {
+  const inh = formFromSettings(STORED_EMPTY);
+  assert.equal(inh.drives, null);
+  const r0 = settingsFromForm(inh, "rdp");
+  assert.ok(r0.ok && r0.settings.desktop === undefined);
+
+  const f = formFromSettings({ desktop: { drives: [{ name: "Docs", path: "/home/me/docs" }] } } as Settings);
+  assert.deepEqual(f.drives, [{ name: "Docs", path: "/home/me/docs", read_only: false }]);
+  f.drives!.push({ name: " Builds ", path: "/srv/builds", read_only: true }, { name: "", path: "", read_only: false });
+  const r = settingsFromForm(f, "rdp");
+  assert.ok(r.ok);
+  assert.deepEqual(r.settings.desktop?.drives, [{ name: "Docs", path: "/home/me/docs" }, { name: "Builds", path: "/srv/builds", read_only: true }]);
+
+  // An empty list overrides a folder's shares; VNC never carries them.
+  const none = formFromSettings(STORED_EMPTY); none.drives = [];
+  const rn = settingsFromForm(none, "rdp");
+  assert.ok(rn.ok); assert.deepEqual(rn.settings.desktop?.drives, []);
+  const rv = settingsFromForm(f, "vnc");
+  assert.ok(rv.ok); assert.equal(rv.settings.desktop?.drives, undefined);
+
+  for (const bad of [[{ name: "a:b", path: "/x" }], [{ name: "x", path: "" }], [{ name: "", path: "/x" }], [{ name: "D", path: "/a" }, { name: "d", path: "/b" }]]) {
+    const b = formFromSettings(STORED_EMPTY); b.drives = bad.map((d) => ({ ...d, read_only: false }));
+    assert.equal(settingsFromForm(b, "rdp").ok, false, JSON.stringify(bad));
+  }
 });

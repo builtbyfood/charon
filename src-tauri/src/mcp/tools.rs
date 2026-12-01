@@ -12,8 +12,8 @@ use tauri::Emitter;
 /// The `tools/list` payload.
 pub fn tool_specs() -> Value {
     let s = |props: Value, required: Value| json!({ "type": "object", "properties": props, "required": required });
-    json!([
-        { "name": "list_sessions", "description": "List open terminal sessions (id, title, kind ssh/local/serial, host, shell, cwd, permission tier, broadcast: source/target/off = its part in the app's broadcast input). A local session's host is this machine's name.",
+    let mut list = json!([
+        { "name": "list_sessions", "description": "List open sessions (id, title, kind ssh/local/serial, or rdp/vnc for desktop tabs (use the desktop_* tools on those), host, shell, cwd, permission tier, broadcast: source/target/off = its part in the app's broadcast input). A local session's host is this machine's name.",
           "inputSchema": s(json!({}), json!([])) },
         { "name": "list_connections", "description": "List the saved connection tree (folders and hosts), without credentials.",
           "inputSchema": s(json!({}), json!([])) },
@@ -29,7 +29,12 @@ pub fn tool_specs() -> Value {
           "inputSchema": s(json!({ "session": { "type": "string" }, "local": { "type": "string" }, "remote": { "type": "string" } }), json!(["session", "local", "remote"])) },
         { "name": "open_in_editor", "description": "Open a file in the app's editor (local path, or a session + remote path). as_root opens it over sudo-sftp: gated like run_command plus the sudo opt-in.",
           "inputSchema": s(json!({ "path": { "type": "string" }, "session": { "type": "string" }, "remote_path": { "type": "string" }, "as_root": { "type": "boolean" } }), json!([])) },
-    ])
+    ]);
+    if let Some(a) = list.as_array_mut() {
+        a.extend(super::desktop::specs());
+        a.extend(super::forwards::specs());
+    }
+    list
 }
 
 fn kind_of(tool: &str, args: &Value) -> ToolKind {
@@ -56,7 +61,7 @@ fn arg_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
 
 /// Effective tier for a call: the session's node tier, else the profile default
 /// (`mcp.default_tier`; for local shells, see `local_tier`).
-async fn tier_for(state: &AppState, session: Option<&str>) -> Tier {
+pub async fn tier_for(state: &AppState, session: Option<&str>) -> Tier {
     let (default, local_default) = {
         let p = state.profile.read().unwrap();
         (
@@ -101,7 +106,18 @@ async fn ask_frontend(
     state: &AppState,
     mcp: &McpShared,
     event: &str,
+    payload: Value,
+) -> Result<Value, String> {
+    ask_frontend_for(state, mcp, event, payload, BRIDGE_TIMEOUT).await
+}
+
+/// `ask_frontend` with its own timeout (desktop_wait_idle waits longer).
+pub(super) async fn ask_frontend_for(
+    state: &AppState,
+    mcp: &McpShared,
+    event: &str,
     mut payload: Value,
+    timeout: std::time::Duration,
 ) -> Result<Value, String> {
     let id = uuid::Uuid::new_v4().to_string();
     payload["req_id"] = json!(id);
@@ -112,7 +128,7 @@ async fn ask_frontend(
         .emit(event, &payload)
         .map_err(|e| e.to_string())?;
     crate::session::wake_ui();
-    match tokio::time::timeout(BRIDGE_TIMEOUT, rx).await {
+    match tokio::time::timeout(timeout, rx).await {
         Ok(Ok(v)) => Ok(v),
         _ => {
             mcp.cancel(&id).await;
@@ -124,7 +140,7 @@ async fn ask_frontend(
 /// Pop an approval dialog for an exec tool. Returns `(allowed, allow_sudo)` where
 /// `allow_sudo` is the dialog's separate "allow sudo password" opt-in (exec-approve
 /// only; a remembered "always" never carries sudo).
-async fn approved(
+pub(super) async fn approved(
     state: &AppState,
     mcp: &McpShared,
     tool: &str,
@@ -210,6 +226,7 @@ pub fn subject(tool: &str, args: &Value) -> Option<String> {
             })
         }
         "get_connection" => s("node_id").map(str::to_string),
+        t if super::desktop::is_desktop_tool(t) => super::desktop::desktop_subject(t, args),
         _ => None,
     }
 }
@@ -244,6 +261,12 @@ pub fn target_decision(tier: Tier, always: bool) -> Decision {
 /// Run one tool call. Returns the MCP tool result value (never a transport error;
 /// tool failures are surfaced as `isError` content).
 pub async fn call(state: &AppState, mcp: &McpShared, name: &str, args: Value) -> Value {
+    if super::desktop::is_desktop_tool(name) {
+        return super::desktop::call(state, mcp, name, args).await;
+    }
+    if super::forwards::is_forward_tool(name) {
+        return super::forwards::call(state, mcp, name, args).await;
+    }
     if name == "run_command" {
         if let Some(targets) = multi_targets(&args) {
             return call_multi(state, mcp, &args, targets).await;
@@ -500,6 +523,14 @@ async fn run_command(
         .await
     {
         return Err("the user is typing in this session; try again in a moment".into());
+    }
+    if let Some(info) = state.sessions.info(session).await {
+        if info.kind == "rdp" || info.kind == "vnc" {
+            return Err(format!(
+                "session {session} is a {} desktop and has no shell: use the desktop_* tools, or run_command on an SSH/local session on the same host",
+                info.kind
+            ));
+        }
     }
     let sess = state
         .sessions

@@ -50,3 +50,11 @@ test("restorePlan puts main first, refreshes saved connections and drops deleted
 test("restorePlan of nothing", () => {
   assert.deepEqual(restorePlan({}, nodes), { tabs: [], active: 0 });
 });
+
+test("desktop tabs are saved and come back as desktops", () => {
+  const nodes = [{ id: "r", parent_id: null, kind: "rdp", name: "win11", sort: 0, settings: {} }] as Node[];
+  const w = toSaved([{ id: "1", title: "win11", open: { kind: "rdp", nodeId: "r" } }, { id: "2", title: "x", open: { kind: "vnc", host: "lab", port: 5901 } }], "1");
+  const plan = restorePlan({ main: w }, nodes);
+  assert.deepEqual(plan.tabs.map((t) => t.open), [{ kind: "rdp", nodeId: "r" }, { kind: "vnc", host: "lab", user: undefined, port: 5901 }]);
+  assert.equal(restorePlan({ main: { tabs: [{ title: "?", open: { kind: "rdp" } }], active: 0 } }, nodes).tabs.length, 0, "no host, no node: dropped");
+});

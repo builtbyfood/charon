@@ -11,6 +11,8 @@ export type ThemePref = ThemeId | "system";
 export const UI_TOKENS = [
   "bg", "bg-raised", "bg-sunken", "line", "fg", "fg-dim", "accent", "on-accent",
   "danger", "warn", "ok", "overlay", "shadow", "term-bg", "muted",
+  // The MCP activity bar (solid violet, apart from amber broadcast and red agent control) and its text.
+  "mcp", "on-mcp",
 ] as const;
 export type UiToken = (typeof UI_TOKENS)[number];
 
@@ -52,6 +54,8 @@ const dark: Theme = {
     "fg-dim": "#959aa5",
     "accent": "#6aa2ff",
     "on-accent": "#06101f",
+    "mcp": "#9d7dff",
+    "on-mcp": "#0b0620",
     "danger": "#ff6b6b",
     "warn": "#ffb454",
     "ok": "#5fd38a",
@@ -97,6 +101,8 @@ const light: Theme = {
     "fg-dim": "#59616d",
     "accent": "#2f6fdb",
     "on-accent": "#ffffff",
+    "mcp": "#6d28d9",
+    "on-mcp": "#ffffff",
     "danger": "#c53434",
     "warn": "#9a5a00",
     "ok": "#1b7f45",

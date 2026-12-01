@@ -1,6 +1,6 @@
 [package]
 name = "charon"
-version = "0.4.0"
+version = "0.8.3"
 description = "Connection manager, terminal, editor and MCP bridge for engineers"
 authors = ["Travis DeLuca"]
 license = "Apache-2.0"
@@ -65,6 +65,31 @@ filetime = "0.2"     # preserve mtime on downloaded files
 tar = "0.4"          # ShellFs whole-tree download (tar -cf - | base64)
 futures = "0.3"      # bounded-concurrency transfer pool
 
+# bridge.rs: the local WebSocket <-> TCP bridge for in-tab RDP/VNC. rustls/tokio-rustls
+# are the versions reqwest already pulls in (aws-lc-rs provider, already built).
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+ironrdp-rdcleanpath = "0.3.1"   # RDCleanPath PDUs (the IronRDP web client's proxy protocol)
+# Drive redirection (RDPDR) served by the bridge: the channel is added to the
+# web client's connection (bridge/rdpdr.rs) and IronRDP's native backend serves
+# the shared folders, confined to each folder.
+ironrdp-core = "0.3.1"
+ironrdp-pdu = "0.11.0"
+ironrdp-svc = "0.10.0"
+ironrdp-rdpdr = "0.9.0"
+ironrdp-rdpdr-native = "0.9.0"
+rustls = "0.23"
+tokio-rustls = "0.26"
+# VNC authentication in the bridge (the webview never sees the VNC password):
+# DES for the VNC challenge (des 0.8 = the cipher 0.4 line aes/cbc already use).
+des = "0.8"
+# Certificate subject / expiry for the RDP and VeNCrypt certificate prompts.
+x509-parser = "0.18"
+# Remote Desktop Manager .rdm exports (import/rdm.rs); already in the tree.
+quick-xml = "0.42"
+
+# console (Round 4 part B): prompt regexes from device profiles; already in the tree.
+regex = "1"
+
 # clipboard.rs: GTK clipboard (works on Wayland); same version tauri/wry use.
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.18"
@@ -81,4 +106,6 @@ strip = true
 
 [dev-dependencies]
 bytes = "1"           # russh channel data (tests build ChannelMsg::Data)
+rcgen = "0.14"        # bridge tests: a self-signed RDP server certificate
 tempfile = "3"
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect"] }  # bridge tests: the client side

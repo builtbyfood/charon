@@ -95,6 +95,9 @@ pub fn parse_sessions(sessions: Vec<RawSession>) -> Parsed {
                 (None, None)
             }
         };
+        let (forwards, warn) = crate::forwards::parse_putty(get("PortForwardings").unwrap_or(""));
+        out.warnings
+            .extend(warn.into_iter().map(|w| format!("{name}: {w}")));
         out.hosts.push(ImportedHost {
             name,
             host,
@@ -105,6 +108,8 @@ pub fn parse_sessions(sessions: Vec<RawSession>) -> Parsed {
             folder: vec![],
             font,
             font_size,
+            forwards,
+            ..Default::default()
         });
     }
     out
@@ -290,6 +295,24 @@ mod tests {
         assert_eq!(web.identity_file, None);
         assert_eq!(web.font.as_deref(), Some("Consolas"));
         assert_eq!(web.font_size, Some(15));
+        let f: Vec<_> = web
+            .forwards
+            .iter()
+            .map(|f| (f.kind, f.port, f.host.as_str(), f.host_port))
+            .collect();
+        use crate::forwards::Kind;
+        assert_eq!(
+            f,
+            vec![
+                (Kind::Local, 8443, "morpheus", 443),
+                (Kind::Remote, 2222, "127.0.0.1", 22),
+                (Kind::Dynamic, 1080, "", 0)
+            ]
+        );
+        assert!(p
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("web prod: PortForwardings \"Lnope\"")));
 
         // user@host in the host box, UserName empty, key file set.
         let keyed = &p.hosts[1];

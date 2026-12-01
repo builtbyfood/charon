@@ -10,14 +10,16 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     Folder,
+    #[default]
     Ssh,
     Serial,
     Local,
     Rdp,
+    Vnc,
 }
 
 /// Fields that can be set on a folder or a host. Everything is optional so
@@ -55,6 +57,15 @@ pub struct Settings {
     pub font: Option<String>,
     #[serde(default)]
     pub font_size: Option<u16>,
+    /// RDP/VNC nodes: domain, resize mode, view-only (`desktop.rs`).
+    #[serde(default)]
+    pub desktop: Option<crate::desktop::DesktopSettings>,
+    /// SSH port forwards (Round 6, `forwards/`); merged with the folder's by id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forwards: Option<Vec<crate::forwards::Forward>>,
+    /// Ids of inherited forwards this node (or folder) switches off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forwards_off: Option<Vec<String>>,
 }
 
 impl Settings {
@@ -83,6 +94,9 @@ impl Settings {
             serial: pick!(serial),
             font: pick!(font),
             font_size: pick!(font_size),
+            desktop: crate::desktop::merge(&self.desktop, &other.desktop),
+            forwards: crate::forwards::merge(&self.forwards, &other.forwards),
+            forwards_off: crate::forwards::merge_off(&self.forwards_off, &other.forwards_off),
         }
     }
 }

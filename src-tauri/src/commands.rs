@@ -334,6 +334,9 @@ pub struct OpenSsh {
     pub remote_shell: Option<String>,
     pub cols: u16,
     pub rows: u16,
+    /// Quick-connect `-L/-R/-D` forwards (started with the node's auto ones).
+    #[serde(default)]
+    pub forwards: Option<Vec<crate::forwards::Forward>>,
 }
 
 #[tauri::command]
@@ -351,6 +354,7 @@ pub async fn session_open_ssh(
             .map_err(OpenError::other)?,
         None => Default::default(),
     };
+    let saved_forwards = crate::forwards::effective(&eff);
     let host = req
         .host
         .or(eff.host)
@@ -440,6 +444,14 @@ pub async fn session_open_ssh(
     info.node_id = req.node_id.clone();
     info.host = Some(host.clone());
     info.remote_shell = shell;
+    if let Some(t) = crate::session::Session::tunnels(&*sess) {
+        state.forwards.open_session(
+            &info.id,
+            t,
+            saved_forwards,
+            req.forwards.unwrap_or_default(),
+        );
+    }
     state.sessions.register(info.clone(), sess).await;
     Ok(info)
 }
@@ -752,6 +764,7 @@ pub async fn session_resize(
 
 #[tauri::command]
 pub async fn session_close(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    state.forwards.close_session(&id);
     if let Ok(s) = state.sessions.get(&id).await {
         let _ = s.close().await;
     }
@@ -846,6 +859,11 @@ pub async fn tab_window_open(
         tauri::WebviewWindowBuilder::new(&app, &label, tauri::WebviewUrl::App("index.html".into()));
     if let Some(dir) = state.paths.webview_data_dir() {
         b = b.data_directory(dir);
+    }
+    // Same browser arguments as the main window (a WebView2 profile requires it).
+    #[cfg(windows)]
+    {
+        b = b.additional_browser_args(crate::paths::WEBVIEW2_ARGS);
     }
     let w = b
         .title("Charon")
@@ -1890,6 +1908,99 @@ pub async fn mcp_regen_token(
     mcp_status(state).await
 }
 
+/// The MCP tier an agent gets on this session (the activity overlay shows it).
+#[tauri::command]
+pub async fn mcp_session_tier(state: State<'_, AppState>, session: String) -> CmdResult<String> {
+    Ok(crate::mcp::tools::tier_for(&state, Some(&session))
+        .await
+        .as_str()
+        .to_string())
+}
+
+// ---------------------------------------------------------------- agents (Round 5)
+
+#[tauri::command]
+pub async fn agents_list(state: State<'_, AppState>) -> CmdResult<crate::agents::app::Listing> {
+    crate::agents::app::list(&state).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn agents_auth(state: State<'_, AppState>) -> CmdResult<crate::agents::AuthInfo> {
+    crate::agents::app::auth(&state).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn agents_version(state: State<'_, AppState>) -> CmdResult<String> {
+    crate::agents::app::version(&state).await.map_err(err)
+}
+
+/// Start or resume a headless run for the Agent tab `id`.
+#[tauri::command]
+pub async fn agent_start(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    opts: crate::agents::StartOpts,
+) -> CmdResult<crate::agents::app::Started> {
+    crate::agents::app::start_headless(&app, &state, id, opts)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+pub fn agent_prompt(state: State<'_, AppState>, id: String, text: String) -> CmdResult<()> {
+    crate::agents::app::prompt(&state, &id, &text).map_err(err)
+}
+
+#[tauri::command]
+pub fn agent_interrupt(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    crate::agents::app::interrupt(&state, &id).map_err(err)
+}
+
+#[tauri::command]
+pub fn agent_revoke(state: State<'_, AppState>, id: String, pattern: String) -> CmdResult<()> {
+    crate::agents::app::revoke(&state, &id, &pattern).map_err(err)
+}
+
+#[tauri::command]
+pub fn agent_stop(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    crate::agents::app::stop(&state, &id);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn agent_transcript(
+    state: State<'_, AppState>,
+    session_id: String,
+    offset: u64,
+) -> CmdResult<crate::agents::app::Chat> {
+    crate::agents::app::transcript(&state, session_id, offset)
+        .await
+        .map_err(err)
+}
+
+/// An interactive session for a terminal tab: the shell and the line to type.
+#[tauri::command]
+pub async fn agent_terminal(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    opts: crate::agents::StartOpts,
+) -> CmdResult<crate::agents::app::TerminalStart> {
+    crate::agents::app::terminal(&app, &state, opts)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+pub fn agent_terminal_closed(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    agent_id: String,
+) -> CmdResult<()> {
+    crate::agents::app::terminal_closed(&app, &state, &agent_id);
+    Ok(())
+}
+
 /// The UI answers an approval / scrollback / open-editor round-trip.
 #[tauri::command]
 pub async fn mcp_answer(
@@ -1989,4 +2100,400 @@ pub async fn tldr_bundle(state: State<'_, AppState>) -> CmdResult<String> {
         .await
         .map_err(err)?;
     Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+// ---- Port forwards (Round 6: forwards/, ssh/forward.rs)
+
+#[tauri::command]
+pub async fn forwards_list(
+    state: State<'_, AppState>,
+    session: String,
+) -> CmdResult<Vec<crate::forwards::run::Status>> {
+    Ok(state.forwards.list(&session))
+}
+
+#[tauri::command]
+pub async fn forward_start(
+    state: State<'_, AppState>,
+    session: String,
+    id: String,
+) -> CmdResult<crate::forwards::run::Status> {
+    state.forwards.start(&session, &id)
+}
+
+#[tauri::command]
+pub async fn forward_stop(
+    state: State<'_, AppState>,
+    session: String,
+    id: String,
+) -> CmdResult<crate::forwards::run::Status> {
+    state.forwards.stop(&session, &id)
+}
+
+/// A one-off forward on a running session (not saved to the node).
+#[tauri::command]
+pub async fn forward_add_adhoc(
+    state: State<'_, AppState>,
+    session: String,
+    forward: crate::forwards::Forward,
+) -> CmdResult<crate::forwards::run::Status> {
+    state.forwards.add_adhoc(&session, forward)
+}
+
+#[tauri::command]
+pub async fn forward_remove(
+    state: State<'_, AppState>,
+    session: String,
+    id: String,
+) -> CmdResult<()> {
+    state.forwards.remove(&session, &id)
+}
+
+#[derive(Serialize)]
+pub struct QuickTarget {
+    pub target: String,
+    pub forwards: Vec<crate::forwards::Forward>,
+}
+
+/// Quick-connect `user@host[:port] -L … -R … -D …`.
+#[tauri::command]
+pub fn forwards_parse_quick(line: String) -> CmdResult<QuickTarget> {
+    let (target, forwards) = crate::forwards::parse_quick(&line)?;
+    Ok(QuickTarget { target, forwards })
+}
+
+/// One `-L/-R/-D` spec (the + ad-hoc row), e.g. `8443:morpheus:443`.
+#[tauri::command]
+pub fn forward_parse(
+    kind: crate::forwards::Kind,
+    spec: String,
+) -> CmdResult<crate::forwards::Forward> {
+    crate::forwards::parse_spec(kind, &spec)
+}
+
+// ---- RDP / VNC tabs (Round 4: desktop/, bridge.rs)
+
+#[derive(Deserialize)]
+pub struct DesktopConnect {
+    /// The tab's session id (chosen by the UI, kept across reconnects and window moves).
+    pub id: String,
+    /// "rdp" | "vnc".
+    pub kind: String,
+    pub node_id: Option<String>,
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub user: Option<String>,
+    /// Typed into the tab's login prompt and not saved; otherwise the vault's.
+    pub password: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct DesktopConnected {
+    /// ws://127.0.0.1:<port>/<kind>/<token>, single use.
+    pub url: String,
+    pub host: String,
+    pub port: u16,
+    pub user: Option<String>,
+    /// RDP only: the web client does NLA (CredSSP) itself, so it is handed the
+    /// password for this connection. VNC passwords stay in the bridge.
+    pub password: Option<String>,
+    pub settings: crate::desktop::DesktopSettings,
+    /// The jump host the connection goes through, if any.
+    pub via: Option<String>,
+    /// An agent may drive this desktop right now (MCP grant), and for how long
+    /// (None = until revoked). A tab that moved windows shows the banner again.
+    pub control: bool,
+    pub control_expires_in_ms: Option<u64>,
+    /// RDP: why the connection's shared folders are not shared this time (a
+    /// folder that is gone, …); the desktop connects without them.
+    pub drives_error: Option<String>,
+}
+
+/// Make a bridge route for one connection attempt of an RDP/VNC tab, registering
+/// the tab's session the first time.
+#[tauri::command]
+pub async fn desktop_connect(
+    state: State<'_, AppState>,
+    req: DesktopConnect,
+) -> Result<DesktopConnected, OpenError> {
+    let kind = match req.kind.as_str() {
+        "rdp" => crate::bridge::Kind::Rdp,
+        "vnc" => crate::bridge::Kind::Vnc,
+        k => return Err(OpenError::other(format!("not a desktop kind: {k:?}"))),
+    };
+    let (eff, node_name) = match &req.node_id {
+        Some(id) => {
+            let store = state.store.lock().await;
+            let eff = store.effective(id).map_err(OpenError::other)?;
+            let name = store.get(id).ok().flatten().map(|n| n.name);
+            (eff, name)
+        }
+        None => (Default::default(), None),
+    };
+    let host = req
+        .host
+        .or(eff.host.clone())
+        .filter(|h| !h.trim().is_empty())
+        .ok_or_else(|| OpenError::other("host required"))?;
+    let port = req
+        .port
+        .or(eff.port)
+        .unwrap_or_else(|| crate::desktop::default_port(&req.kind));
+    let user = req.user.or(eff.user.clone()).filter(|u| !u.is_empty());
+    let need = |message: &str| OpenError {
+        kind: "need_credential",
+        message: message.to_string(),
+        hostkey: None,
+        user: user.clone(),
+    };
+    let password: Option<String> = match req.password {
+        Some(p) => Some(p),
+        None => match &eff.credential {
+            Some(name) => match state.vault.get(name).map_err(OpenError::other)? {
+                Some(mut s) if s.kind == SecretKind::Password => Some(std::mem::take(&mut s.value)),
+                Some(_) => {
+                    return Err(OpenError::other(format!(
+                        "credential {name:?} is a key; {} needs a password",
+                        req.kind.to_uppercase()
+                    )))
+                }
+                None => return Err(need(&format!("credential {name:?} is not in the vault"))),
+            },
+            None => None,
+        },
+    };
+    if kind == crate::bridge::Kind::Rdp && (password.is_none() || user.is_none()) {
+        return Err(need("RDP needs a user name and password"));
+    }
+
+    // Through the folder's / node's jump host, like SSH. Hops without their own
+    // credential reuse this one.
+    let mut hops = Vec::new();
+    let via = eff.jump_host.clone().filter(|j| !j.trim().is_empty());
+    if let Some(j) = &via {
+        let store = state.store.lock().await;
+        let default_user = user.clone().unwrap_or_else(whoami);
+        let default_auth = Auth::Password(password.clone().unwrap_or_default());
+        resolve_jumps(
+            &store,
+            state.vault.as_ref(),
+            j,
+            &default_user,
+            &default_auth,
+            &mut hops,
+            0,
+        )?;
+    }
+    let keepalive = {
+        let secs = state.profile.read().unwrap().ssh.keepalive_seconds;
+        (secs > 0).then(|| std::time::Duration::from_secs(secs))
+    };
+
+    if state.sessions.info(&req.id).await.is_none() {
+        let title = node_name.unwrap_or_else(|| match &user {
+            Some(u) => format!("{u}@{host}"),
+            None => host.clone(),
+        });
+        let kind_str = if kind == crate::bridge::Kind::Rdp {
+            "rdp"
+        } else {
+            "vnc"
+        };
+        let mut info = SessionInfo::new(req.id.clone(), title, kind_str);
+        info.node_id = req.node_id.clone();
+        info.host = Some(host.clone());
+        state
+            .sessions
+            .register(
+                info,
+                std::sync::Arc::new(crate::desktop::DesktopSession { kind: kind_str }),
+            )
+            .await;
+    }
+
+    let bridge = crate::desktop::open::bridge(&state.bridge)
+        .await
+        .map_err(OpenError::other)?;
+    let vnc = (kind == crate::bridge::Kind::Vnc).then(|| crate::bridge::vnc::VncAuth {
+        username: user.clone(),
+        password: password.clone().map(zeroize::Zeroizing::new),
+    });
+    // RDP: shared folders, checked now (a missing folder connects without drives).
+    let mut drives_error = None;
+    let drives: Option<std::sync::Arc<dyn crate::bridge::rdpdr::MakeChannel>> =
+        match (kind, eff.desktop.as_ref().and_then(|d| d.drives.clone())) {
+            (crate::bridge::Kind::Rdp, Some(list)) if !list.is_empty() => {
+                match crate::desktop::drives::Shares::new(list) {
+                    Ok(s) => Some(std::sync::Arc::new(s)),
+                    Err(e) => {
+                        drives_error = Some(format!("{e:#}"));
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
+    let route = crate::desktop::open::route(
+        &state.sessions,
+        &state.hostkeys,
+        &state.certs,
+        crate::desktop::open::RouteSpec {
+            id: req.id.clone(),
+            kind,
+            host: host.clone(),
+            port,
+            hops,
+            keepalive,
+            vnc,
+            drives,
+        },
+    );
+    let token = bridge.add(route);
+    let grant = state
+        .mcp
+        .desktop
+        .remaining(&req.id, std::time::Instant::now());
+    tracing::info!(session = %req.id, kind = %req.kind, %host, port, via = ?via, "desktop route ready");
+    Ok(DesktopConnected {
+        url: bridge.url(kind, &token),
+        host,
+        port,
+        user,
+        password: if kind == crate::bridge::Kind::Rdp {
+            password
+        } else {
+            None
+        },
+        settings: eff.desktop.unwrap_or_default(),
+        via,
+        control: grant.is_some(),
+        control_expires_in_ms: grant.flatten().map(|d| d.as_millis() as u64),
+        drives_error,
+    })
+}
+
+/// The tab's answer to a `desktop:cert:{id}` prompt.
+#[tauri::command]
+pub async fn desktop_cert_answer(
+    state: State<'_, AppState>,
+    id: String,
+    accept: bool,
+) -> CmdResult<()> {
+    state
+        .sessions
+        .answer_hostkey(&crate::desktop::open::cert_key(&id), accept)
+        .await
+        .map_err(err)
+}
+
+/// Revoke an agent's desktop-control grant on a session (the tab's Revoke
+/// button, or the tab closing).
+#[tauri::command]
+pub async fn desktop_revoke(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> CmdResult<bool> {
+    let had = state.mcp.desktop.revoke(&id);
+    crate::mcp::desktop::announce_grant(&app, &id, None, false);
+    Ok(had)
+}
+
+// ── RDP clipboard files (desktop::files) ─────────────────────────────────────
+
+/// The local files and folders a user sends to an RDP tab, walked into the
+/// collection the web client puts on the remote clipboard.
+#[tauri::command]
+pub async fn desktop_files_list(
+    paths: Vec<String>,
+) -> CmdResult<Vec<crate::desktop::files::LocalEntry>> {
+    tokio::task::spawn_blocking(move || crate::desktop::files::list_local(&paths))
+        .await
+        .map_err(err)?
+        .map_err(err)
+}
+
+/// One local file's bytes (a file the user chose to send), as a binary reply.
+#[tauri::command]
+pub async fn desktop_file_read(path: String) -> CmdResult<tauri::ipc::Response> {
+    let bytes = tokio::fs::read(&path).await.map_err(err)?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+/// Where a file or folder copied from the remote lands under `dir` (the folder
+/// the user picked): its untrusted name and relative path are checked, a taken
+/// file name gets a number, parent folders are made and the file is created
+/// empty (so the name is ours). Returns the path to write to.
+#[tauri::command]
+pub async fn desktop_save_target(
+    dir: String,
+    rel: Option<String>,
+    name: String,
+    is_dir: bool,
+) -> CmdResult<String> {
+    tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
+        let target = crate::desktop::files::safe_target(
+            std::path::Path::new(&dir),
+            rel.as_deref().unwrap_or(""),
+            &name,
+        )?;
+        if is_dir {
+            std::fs::create_dir_all(&target)?;
+            return Ok(target.to_string_lossy().into_owned());
+        }
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        // create_new: if another save takes the name between the check and here, try the next.
+        loop {
+            let p = crate::desktop::files::unique_path(&target, |c| c.exists());
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&p)
+            {
+                Ok(_) => return Ok(p.to_string_lossy().into_owned()),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    })
+    .await
+    .map_err(err)?
+    .map_err(err)
+}
+
+/// Write one chunk of a file copied from the remote. Binary body; headers
+/// `x-path` (base64 of the UTF-8 path `desktop_save_target` returned) and
+/// `x-offset`.
+#[tauri::command]
+pub async fn desktop_file_write(request: tauri::ipc::Request<'_>) -> CmdResult<()> {
+    use base64::Engine;
+    let tauri::ipc::InvokeBody::Raw(data) = request.body() else {
+        return Err("expected a binary body".into());
+    };
+    let h = |k: &str| {
+        request
+            .headers()
+            .get(k)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+            .ok_or_else(|| format!("missing {k}"))
+    };
+    let path = base64::engine::general_purpose::STANDARD
+        .decode(h("x-path")?)
+        .map_err(err)?;
+    let path = String::from_utf8(path).map_err(err)?;
+    let offset: u64 = h("x-offset")?.parse().map_err(err)?;
+    let data = data.clone();
+    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut f = std::fs::OpenOptions::new().write(true).open(&path)?;
+        f.seek(SeekFrom::Start(offset))?;
+        f.write_all(&data)?;
+        Ok(())
+    })
+    .await
+    .map_err(err)?
+    .map_err(err)
 }

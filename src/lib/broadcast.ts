@@ -52,11 +52,16 @@ export function isTerminalReport(d: string): boolean {
 
 /**
  * Which of the source terminal's `onData` goes to the targets, decided by where
- * it came from, never by timing: keyboard input does; a paste's own echo through
- * `term.paste` doesn't (the paste is fanned out once, separately); xterm's replies
- * to the remote (cursor/status reports, mouse, focus) don't.
+ * it came from, never by timing. A whitelist: only what xterm marks as the
+ * user's (`user`, from `xtermorigin.ts`) fans out, so anything xterm sends on its
+ * own in answer to the program stays with its own session, whatever its shape.
+ * Of the user's, a paste's own echo through `term.paste` doesn't (the paste is
+ * fanned out once, separately) and mouse reports don't (they are positions on
+ * this screen). `user` undefined = origin unknown (xterm without the hook): then
+ * the reply list decides, as before.
  */
-export function fansOut(data: string, pasting: boolean): boolean {
+export function fansOut(data: string, pasting: boolean, user?: boolean): boolean {
+  if (user === false) return false;
   return !pasting && data.length > 0 && !isTerminalReport(data);
 }
 
@@ -103,7 +108,7 @@ export async function fanSudo(targets: { session: string; prompted: boolean }[],
 }
 
 /** Commands that ask before a broadcast Enter sends them (profile `broadcast.confirm_prefixes`). */
-export const DANGEROUS_DEFAULT = ["rm", "dd", "mkfs", "shutdown", "reboot", "poweroff", "halt", "systemctl stop"];
+export const DANGEROUS_DEFAULT = ["rm", "dd", "mkfs", "shutdown", "reboot", "poweroff", "halt", "systemctl stop", "systemctl disable", "kill", "Remove-Item", "Stop-Computer", "Restart-Computer", "Stop-Process", "Set-ExecutionPolicy", "Invoke-Expression", "Format-Volume"];
 
 /**
  * The first prefix in `prefixes` that a command in `line` starts with, or null.

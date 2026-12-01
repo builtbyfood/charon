@@ -1,6 +1,7 @@
 // Frontend mirror of connections.rs inheritance, used to show what a folder
 // contributes to the nodes under it. The backend's `effective()` is authoritative.
 import type { Node, Settings } from "./api";
+import { mergeForwards } from "./forwards.ts";
 import type { SessionFont } from "./prefs";
 
 /** `over` wins wherever it has a value (same rule as `Settings::merged_with`). */
@@ -8,6 +9,16 @@ export function mergeSettings(base: Settings, over: Settings): Settings {
   const out: Settings = { ...base };
   for (const [k, v] of Object.entries(over)) {
     if (v !== undefined && v !== null && v !== "") (out as Record<string, unknown>)[k] = v;
+  }
+  // Forwards merge by id; switched-off ids add up (forwards::merge / merge_off).
+  if (base.forwards || over.forwards) out.forwards = mergeForwards(base.forwards, over.forwards);
+  if (base.forwards_off || over.forwards_off) out.forwards_off = [...new Set([...(base.forwards_off ?? []), ...(over.forwards_off ?? [])])];
+  // The desktop block inherits per field, like the backend's `desktop::merge`.
+  if (base.desktop && over.desktop) {
+    out.desktop = { ...base.desktop };
+    for (const [k, v] of Object.entries(over.desktop)) {
+      if (v !== undefined && v !== null && v !== "") (out.desktop as Record<string, unknown>)[k] = v;
+    }
   }
   return out;
 }

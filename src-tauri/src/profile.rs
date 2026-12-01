@@ -40,7 +40,8 @@ section!(TerminalPrefs {
     timestamps: bool = false,
     /// Log each output chunk's emit/receive/paint times (diagnostics).
     trace_output: bool = false,
-    copy_on_select: bool = false,
+    /// Selecting text copies it (PuTTY / MobaXterm habit). On for new profiles.
+    copy_on_select: bool = true,
     ctrl_c_copies_when_selected: bool = true,
     middle_click_paste: bool = true,
     bracketed_paste: bool = true,
@@ -109,12 +110,51 @@ section!(Sudo {
     auto_send: bool = false,
 });
 
+/// `broadcast.confirm_prefixes` before 0.7.1; a profile still holding exactly
+/// this gets the new default (`upgrade`).
+const CONFIRM_OLD: &[&str] = &[
+    "rm",
+    "dd",
+    "mkfs",
+    "shutdown",
+    "reboot",
+    "poweroff",
+    "halt",
+    "systemctl stop",
+];
+pub const CONFIRM_DEFAULT: &[&str] = &[
+    "rm",
+    "dd",
+    "mkfs",
+    "shutdown",
+    "reboot",
+    "poweroff",
+    "halt",
+    "systemctl stop",
+    "systemctl disable",
+    "kill",
+    "Remove-Item",
+    "Stop-Computer",
+    "Restart-Computer",
+    "Stop-Process",
+    "Set-ExecutionPolicy",
+    "Invoke-Expression",
+    "Format-Volume",
+];
+
 section!(Broadcast {
     /// Broadcast input switches itself off after this many minutes without input; 0 = never.
     idle_off_minutes: u32 = 10,
     /// While broadcasting, Enter on a command starting with one of these asks first.
+    /// Agent tabs use the same list: these always ask (`agents.always_ask`).
     confirm: bool = true,
-    confirm_prefixes: Vec<String> = ["rm", "dd", "mkfs", "shutdown", "reboot", "poweroff", "halt", "systemctl stop"].iter().map(|s| s.to_string()).collect(),
+    confirm_prefixes: Vec<String> = CONFIRM_DEFAULT.iter().map(|s| s.to_string()).collect(),
+});
+
+section!(Flags {
+    /// The flag picker: a popup of a command's options while typing `cmd -…`
+    /// (status-bar "flags" switch, right-click menu).
+    enabled: bool = true,
 });
 
 section!(Local {
@@ -126,6 +166,18 @@ section!(Local {
     /// | "trusted". Local (admin) ignores it and stays "read" unless its node says
     /// otherwise.
     mcp_tier: String = "read".into(),
+});
+
+section!(Agents {
+    /// Round 5: the Agents sidebar tab (Claude Code sessions). Off until turned on
+    /// in Settings → Agents.
+    enabled: bool = false,
+    /// The `claude` program; empty = `claude` on PATH (or ~/.local/bin).
+    claude_path: String = "".into(),
+    /// Headless sessions: commands on `broadcast.confirm_prefixes`, sudo, piping
+    /// into a shell, and writes outside the project folder ask every time, even
+    /// when a session allow would cover them.
+    always_ask: bool = true,
 });
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -149,6 +201,10 @@ pub struct Profile {
     pub local: Local,
     #[serde(default)]
     pub broadcast: Broadcast,
+    #[serde(default)]
+    pub agents: Agents,
+    #[serde(default)]
+    pub flags: Flags,
     /// Sections this build does not model yet (docs, …) pass through untouched.
     #[serde(flatten)]
     pub extra: toml::Table,
@@ -169,6 +225,8 @@ impl Default for Profile {
             sudo: Default::default(),
             local: Default::default(),
             broadcast: Default::default(),
+            agents: Default::default(),
+            flags: Default::default(),
             extra: toml::Table::new(),
         }
     }
@@ -176,7 +234,17 @@ impl Default for Profile {
 
 impl Profile {
     pub fn parse(text: &str) -> Result<Self> {
-        toml::from_str(text).context("parse profile")
+        let mut p: Self = toml::from_str(text).context("parse profile")?;
+        p.upgrade();
+        Ok(p)
+    }
+
+    /// Defaults that changed: a value still equal to the old default moves on.
+    fn upgrade(&mut self) {
+        if self.broadcast.confirm_prefixes == CONFIRM_OLD {
+            self.broadcast.confirm_prefixes =
+                CONFIRM_DEFAULT.iter().map(|s| s.to_string()).collect();
+        }
     }
 
     pub fn to_toml(&self) -> Result<String> {
@@ -234,7 +302,12 @@ mod tests {
         assert_eq!(p.name, "default");
         assert_eq!(p.appearance.font_size, 13);
         assert_eq!(p.appearance.scrollback, 50_000);
-        assert!(!p.terminal.copy_on_select);
+        assert!(p.terminal.copy_on_select);
+        assert!(p.flags.enabled);
+        assert_eq!(
+            p.terminal.copy_on_select,
+            TerminalPrefs::default().copy_on_select
+        );
         assert_eq!(p.commands.jump_keys, vec!["Ctrl+Up", "Ctrl+Down"]);
         // mcp / ssh are modelled now; their sections parse.
         assert!(!p.mcp.enabled);
@@ -270,6 +343,30 @@ mod tests {
         let text = p.to_toml().unwrap();
         assert!(text.contains("custom_thing = true"), "{text}");
         assert_eq!(Profile::parse(&text).unwrap(), p);
+    }
+
+    #[test]
+    fn the_old_confirm_list_gets_the_new_default() {
+        let p = Profile::parse("[broadcast]
+confirm_prefixes = [\"rm\", \"dd\", \"mkfs\", \"shutdown\", \"reboot\", \"poweroff\", \"halt\", \"systemctl stop\"]
+").unwrap();
+        assert!(p
+            .broadcast
+            .confirm_prefixes
+            .iter()
+            .any(|s| s == "Remove-Item"));
+        let mine = Profile::parse(
+            "[broadcast]
+confirm_prefixes = [\"rm\"]
+",
+        )
+        .unwrap();
+        assert_eq!(
+            mine.broadcast.confirm_prefixes,
+            ["rm"],
+            "a list of one's own stays"
+        );
+        assert!(Profile::default().agents.always_ask);
     }
 
     #[test]

@@ -6,7 +6,8 @@
   import { THEMES, type ThemePref } from "./themes";
   import type { LinuxRepaint } from "./api";
 
-  let { theme, font, fontSize, renderer, trace, restoreTabs, os, linuxRepaint, ontheme, onfont, onrenderer, ontrace, onrestoretabs, onlinuxrepaint, onclose }: {
+  let { theme, font, fontSize, renderer, trace, restoreTabs, os, linuxRepaint, ontheme, onfont, onrenderer, ontrace, onrestoretabs, onlinuxrepaint, onclose,
+    agentsOn = false, claudePath = "", onagents, copyOnSelect = true, flagPicker = true, onpref }: {
     theme: ThemePref;
     font: string;
     fontSize: number;
@@ -22,7 +23,16 @@
     onrestoretabs: (on: boolean) => void;
     onlinuxrepaint: (m: LinuxRepaint) => void;
     onclose: () => void;
+    /** Round 5: the Agents sidebar tab and the `claude` program it runs. */
+    agentsOn?: boolean;
+    claudePath?: string;
+    onagents?: (on: boolean, claudePath: string) => void;
+    copyOnSelect?: boolean;
+    flagPicker?: boolean;
+    onpref?: (key: "copyOnSelect" | "flagPicker", on: boolean) => void;
   } = $props();
+  // svelte-ignore state_referenced_locally
+  let claude = $state(claudePath);
 
   // Local copies for the picker; reported on change.
   // svelte-ignore state_referenced_locally
@@ -94,10 +104,31 @@
       <p>For systems where the screen only updates after a key press or click (WebKitGTK not presenting new frames): Charon asks GTK to redraw after output, at most every 16 ms. Off by default: the known cause (WebKitGTK's DMABUF renderer forced off) is handled at start. <code>CHARON_REPAINT=off|draw|resize|nudge</code> overrides this.</p>
     {/if}
     <label class="sw">
+      <input type="checkbox" checked={copyOnSelect} onchange={(e) => onpref?.("copyOnSelect", (e.currentTarget as HTMLInputElement).checked)} />
+      <span>Copy on select</span>
+    </label>
+    <p>Selecting text in a terminal copies it to the clipboard, as in PuTTY and MobaXterm. Also in the terminal's right-click menu.</p>
+    <label class="sw">
+      <input type="checkbox" checked={flagPicker} onchange={(e) => onpref?.("flagPicker", (e.currentTarget as HTMLInputElement).checked)} />
+      <span>Flag picker</span>
+    </label>
+    <p>While you type <code>cmd -</code>, a list of the command's options (from tldr and <code>--help</code>). Never opens on a line recalled from history. Also the <code>flags</code> switch in a terminal's status bar.</p>
+    <label class="sw">
       <input type="checkbox" checked={trace} onchange={(e) => ontrace((e.currentTarget as HTMLInputElement).checked)} />
       <span>Trace output timing</span>
     </label>
     <p>Diagnostics: logs when each chunk of terminal output is sent, received, parsed and painted (<code>[charon] out:</code> lines, also on stdout). Leave off normally.</p>
+
+    <h3>Agents</h3>
+    <label class="sw">
+      <input type="checkbox" checked={agentsOn} onchange={(e) => onagents?.((e.currentTarget as HTMLInputElement).checked, claude)} />
+      <span>Claude Code sessions (Agents tab in the sidebar)</span>
+    </label>
+    <p>Lists the Claude Code sessions on this computer, opens them in a terminal or an Agent tab, and starts new ones. Sessions Charon starts ask you in a dialog before each tool use that isn't allowed, and every answer goes to <code>mcp.log</code>. Nothing is written into your projects.</p>
+    <label class="field">
+      <span>Claude Code program <span class="dim">empty = <code>claude</code> on PATH</span></span>
+      <input class="mono" bind:value={claude} placeholder="claude" spellcheck="false" onchange={() => onagents?.(agentsOn, claude.trim())} />
+    </label>
     <div class="foot"><button type="button" onclick={onclose}>Close</button></div>
   </div>
 </div>
@@ -112,6 +143,7 @@
   .field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
   .field.row { flex-direction: row; align-items: center; gap: 10px; }
   .sw { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+  .mono { font-family: var(--font-mono); }
   .themes { display: flex; gap: 8px; }
   .theme { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 8px; font-size: 12px; background: var(--bg); }
   .theme.sel { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }

@@ -22,10 +22,39 @@ pub(super) struct Handler {
     host: String,
     port: u16,
     keys: Arc<HostKeys>,
+    /// The target's remote forwards (None on jump hops and tunnels).
+    routes: Option<Arc<super::forward::Routes>>,
 }
 
 impl client::Handler for Handler {
     type Error = SshError;
+
+    /// The server opens a channel for one of our remote (-R) forwards.
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        connected_address: &str,
+        connected_port: u32,
+        originator_address: &str,
+        originator_port: u32,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        let known = self.routes.as_ref().is_some_and(|r| r.has(connected_port));
+        if !known {
+            tracing::warn!(session = %self.id, %connected_address, connected_port, "forwarded-tcpip for a port we did not ask for");
+            reply
+                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        }
+        reply.accept().await;
+        tracing::info!(session = %self.id, connected_port, origin = %format!("{originator_address}:{originator_port}"), "remote forward connection");
+        if let Some(r) = &self.routes {
+            r.deliver(connected_port, channel);
+        }
+        Ok(())
+    }
 
     async fn check_server_key(
         &mut self,
@@ -232,57 +261,9 @@ impl SshSession {
         });
 
         let app = mgr.app().clone();
-        let handler = |host: &str, port: u16| Handler {
-            mgr: mgr.clone(),
-            id: id.clone(),
-            host: host.to_string(),
-            port,
-            keys: keys.clone(),
-        };
-
-        // Walk the bastions. Each hop is authenticated in turn, then asked to open a
-        // direct-tcpip channel to the next host; that channel is the next hop's TCP.
-        let mut jumps: Vec<Handle<Handler>> = Vec::new();
-        let mut tunnel: Option<russh::ChannelStream<client::Msg>> = None;
-        for (i, hop) in p.jumps.iter().enumerate() {
-            let next = p
-                .jumps
-                .get(i + 1)
-                .map(|h| (h.host.as_str(), h.port))
-                .unwrap_or((p.host.as_str(), p.port));
-            tracing::info!(session = %id, hop = %hop.host, port = hop.port, next = %next.0, "connecting via jump host");
-            let mut h = match tunnel.take() {
-                None => {
-                    client::connect(
-                        config.clone(),
-                        (hop.host.as_str(), hop.port),
-                        handler(&hop.host, hop.port),
-                    )
-                    .await
-                }
-                Some(stream) => {
-                    client::connect_stream(config.clone(), stream, handler(&hop.host, hop.port))
-                        .await
-                }
-            }
-            .with_context(|| format!("connect jump host {}:{}", hop.host, hop.port))?;
-            authenticate(&mut h, &hop.user, &hop.host, &hop.auth).await?;
-            let chan = h
-                .channel_open_direct_tcpip(next.0, next.1 as u32, "127.0.0.1", 0)
-                .await
-                .with_context(|| format!("{} could not reach {}:{}", hop.host, next.0, next.1))?;
-            tunnel = Some(chan.into_stream());
-            jumps.push(h);
-        }
-
-        let mut handle = match tunnel.take() {
-            None => {
-                client::connect(config, (p.host.as_str(), p.port), handler(&p.host, p.port)).await
-            }
-            Some(stream) => client::connect_stream(config, stream, handler(&p.host, p.port)).await,
-        }
-        .with_context(|| format!("connect {}:{}", p.host, p.port))?;
-        authenticate(&mut handle, &p.user, &p.host, &p.auth).await?;
+        let routes = Arc::new(super::forward::Routes::default());
+        let (handle, jumps) =
+            open_authenticated(&mgr, &keys, &id, &config, &p, Some(routes.clone())).await?;
 
         let channel = handle.channel_open_session().await?;
         channel
@@ -313,11 +294,188 @@ impl SshSession {
             _ => None,
         };
         Ok(Arc::new(Self {
-            handle: Mutex::new(handle),
+            handle: Arc::new(Mutex::new(handle)),
+            routes,
             jumps: Mutex::new(jumps),
             tx,
             sftp: Mutex::new(None),
             auth_password,
         }))
+    }
+}
+
+/// Walk the bastions, then connect and authenticate the target. Each hop is
+/// authenticated in turn, then asked to open a direct-tcpip channel to the next
+/// host; that channel is the next hop's TCP. Returns the target's handle and the
+/// hop handles (keep them alive as long as the target).
+async fn open_authenticated(
+    mgr: &SessionManager,
+    keys: &Arc<HostKeys>,
+    id: &str,
+    config: &Arc<client::Config>,
+    p: &SshParams,
+    routes: Option<Arc<super::forward::Routes>>,
+) -> Result<(Handle<Handler>, Vec<Handle<Handler>>)> {
+    let (jumps, tunnel) = walk_hops(mgr, keys, id, config, &p.jumps, (&p.host, p.port)).await?;
+    let handler = Handler {
+        mgr: mgr.clone(),
+        id: id.to_string(),
+        host: p.host.clone(),
+        port: p.port,
+        keys: keys.clone(),
+        routes,
+    };
+    let mut handle = match tunnel {
+        None => client::connect(config.clone(), (p.host.as_str(), p.port), handler).await,
+        Some(stream) => client::connect_stream(config.clone(), stream, handler).await,
+    }
+    .with_context(|| format!("connect {}:{}", p.host, p.port))?;
+    authenticate(&mut handle, &p.user, &p.host, &p.auth).await?;
+    Ok((handle, jumps))
+}
+
+/// Connect and authenticate `hops` in order; the last one opens a direct-tcpip
+/// channel to `target`. No hops = no channel (the caller connects directly).
+async fn walk_hops(
+    mgr: &SessionManager,
+    keys: &Arc<HostKeys>,
+    id: &str,
+    config: &Arc<client::Config>,
+    hops: &[super::Hop],
+    target: (&str, u16),
+) -> Result<(
+    Vec<Handle<Handler>>,
+    Option<russh::ChannelStream<client::Msg>>,
+)> {
+    let mut jumps: Vec<Handle<Handler>> = Vec::new();
+    let mut tunnel: Option<russh::ChannelStream<client::Msg>> = None;
+    for (i, hop) in hops.iter().enumerate() {
+        let next = hops
+            .get(i + 1)
+            .map(|h| (h.host.as_str(), h.port))
+            .unwrap_or(target);
+        tracing::info!(session = %id, hop = %hop.host, port = hop.port, next = %next.0, "connecting via jump host");
+        let handler = Handler {
+            mgr: mgr.clone(),
+            id: id.to_string(),
+            host: hop.host.clone(),
+            port: hop.port,
+            keys: keys.clone(),
+            routes: None,
+        };
+        let mut h = match tunnel.take() {
+            None => client::connect(config.clone(), (hop.host.as_str(), hop.port), handler).await,
+            Some(stream) => client::connect_stream(config.clone(), stream, handler).await,
+        }
+        .with_context(|| format!("connect jump host {}:{}", hop.host, hop.port))?;
+        authenticate(&mut h, &hop.user, &hop.host, &hop.auth).await?;
+        let chan = h
+            .channel_open_direct_tcpip(next.0, next.1 as u32, "127.0.0.1", 0)
+            .await
+            .with_context(|| format!("{} could not reach {}:{}", hop.host, next.0, next.1))?;
+        tunnel = Some(chan.into_stream());
+        jumps.push(h);
+    }
+    Ok((jumps, tunnel))
+}
+
+fn tunnel_config(keepalive: Option<std::time::Duration>) -> Arc<client::Config> {
+    Arc::new(client::Config {
+        inactivity_timeout: None,
+        keepalive_interval: keepalive,
+        keepalive_max: 3,
+        ..Default::default()
+    })
+}
+
+/// A TCP connection to `host:port` carried through SSH jump hosts (RDP, VNC and
+/// console tcp/telnet nodes with a `jump_host`). Host keys of the hops go through
+/// the usual prompt, routed to `id` (`ssh:hostkey:{id}`).
+pub struct Tunnel {
+    stream: russh::ChannelStream<client::Msg>,
+    /// The hop connections; dropping them would close the channel.
+    _hops: Vec<Handle<Handler>>,
+}
+
+impl Tunnel {
+    pub async fn open(
+        mgr: &SessionManager,
+        keys: &Arc<HostKeys>,
+        id: &str,
+        hops: &[super::Hop],
+        host: &str,
+        port: u16,
+        keepalive: Option<std::time::Duration>,
+    ) -> Result<Self> {
+        anyhow::ensure!(!hops.is_empty(), "a tunnel needs at least one jump host");
+        let config = tunnel_config(keepalive);
+        let (hops, stream) = walk_hops(mgr, keys, id, &config, hops, (host, port)).await?;
+        Ok(Self {
+            stream: stream.expect("hops were given, so the last one opened a channel"),
+            _hops: hops,
+        })
+    }
+}
+
+impl tokio::io::AsyncRead for Tunnel {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for Tunnel {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+/// An interactive shell channel the caller drives itself (console `ssh-vsp`: the
+/// BMC's CLI, then its virtual serial port). Output is NOT sent to the UI here.
+pub struct RawShell {
+    pub channel: russh::Channel<client::Msg>,
+    /// The target and hop connections; dropping them ends the session.
+    _handle: Handle<Handler>,
+    _hops: Vec<Handle<Handler>>,
+}
+
+impl RawShell {
+    pub async fn open(
+        mgr: &SessionManager,
+        keys: &Arc<HostKeys>,
+        id: &str,
+        p: &SshParams,
+    ) -> Result<Self> {
+        let config = tunnel_config(p.keepalive);
+        let (handle, hops) = open_authenticated(mgr, keys, id, &config, p, None).await?;
+        let channel = handle.channel_open_session().await?;
+        channel
+            .request_pty(false, "vt100", p.cols as u32, p.rows as u32, 0, 0, &[])
+            .await?;
+        channel.request_shell(true).await?;
+        Ok(Self {
+            channel,
+            _handle: handle,
+            _hops: hops,
+        })
     }
 }

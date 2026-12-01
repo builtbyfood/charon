@@ -1,4 +1,5 @@
-//! `~/.ssh/config` importer: Host, HostName, User, Port, IdentityFile, ProxyJump.
+//! `~/.ssh/config` importer: Host, HostName, User, Port, IdentityFile, ProxyJump,
+//! LocalForward / RemoteForward / DynamicForward.
 //! Wildcard `Host` patterns and `Match`/`Include` blocks are skipped with a warning;
 //! a wildcard block's values are not applied as defaults (ssh's first-wins merge
 //! semantics are more than this needs).
@@ -92,6 +93,17 @@ pub fn parse(text: &str) -> Parsed {
             "proxyjump" => current
                 .iter_mut()
                 .for_each(|h| h.jump_host = Some(value.to_string())),
+            k @ ("localforward" | "remoteforward" | "dynamicforward") => {
+                match crate::forwards::parse_ssh_config(k, value) {
+                    Ok(f) => current.iter_mut().for_each(|h| {
+                        // Each alias gets its own copy (own id).
+                        let mut f = f.clone();
+                        f.id = crate::forwards::new_id();
+                        h.forwards.push(f);
+                    }),
+                    Err(e) => out.warnings.push(format!("line {}: {e}", lineno + 1)),
+                }
+            }
             _ => {}
         }
     }
@@ -137,6 +149,34 @@ mod tests {
 
         // No HostName → alias is the address.
         assert_eq!(p.hosts[4].host, "plain");
+
+        // Forwards, in all three keywords.
+        let b = &p.hosts[2];
+        let f: Vec<_> = b
+            .forwards
+            .iter()
+            .map(|f| {
+                (
+                    f.kind,
+                    f.bind.as_str(),
+                    f.port,
+                    f.host.as_str(),
+                    f.host_port,
+                )
+            })
+            .collect();
+        use crate::forwards::Kind;
+        assert_eq!(
+            f,
+            vec![
+                (Kind::Local, "127.0.0.1", 8443, "morpheus", 443),
+                (Kind::Local, "0.0.0.0", 5432, "db.internal", 5432),
+                (Kind::Remote, "127.0.0.1", 2222, "localhost", 22),
+                (Kind::Dynamic, "127.0.0.1", 1080, "", 0),
+            ]
+        );
+        assert!(b.forwards.iter().all(|f| f.auto));
+        assert!(p.warnings.iter().any(|w| w.contains("remote SOCKS")));
 
         assert!(p.warnings.iter().any(|w| w.contains("wildcard")));
         assert!(p.warnings.iter().any(|w| w.contains("Match")));

@@ -5,6 +5,7 @@ Protocol=ssh
 PortNumber=2200
 CloseOnExit=1
 UserName=ops
+PortForwardings=L8443=morpheus:443,R2222=127.0.0.1:22,D1080,Lnope
 PublicKeyFile=
 TerminalType=xterm
 Font=Consolas

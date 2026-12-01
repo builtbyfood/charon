@@ -102,6 +102,10 @@ pub trait Session: Send + Sync {
     /// The UI detected the shell running in the session ("bash", "pwsh", …), or
     /// lost track of it (None). Local sessions pick the hidden-command syntax from it.
     fn shell_changed(&self, _shell: Option<&str>) {}
+    /// SSH sessions: what port forwards run over (`crate::forwards`).
+    fn tunnels(&self) -> Option<Arc<dyn crate::forwards::run::Tunnels>> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]

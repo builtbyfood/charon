@@ -42,9 +42,34 @@ impl AppPaths {
     }
 }
 
+/// WebView2 (Windows) browser arguments for every Charon window: wry's defaults
+/// plus no background throttling. A covered or unfocused window is otherwise
+/// "hidden" to Chromium (native occlusion), its timers are throttled, and an RDP
+/// tab's client stops drawing frames until the next input (stale screenshots for
+/// MCP agents, a picture that lags the remote desktop). Every webview sharing a
+/// profile must be created with the same arguments, so main and tab windows both
+/// use this. Tauri's `background_throttling` does nothing on Windows.
+pub const WEBVIEW2_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion,IntensiveWakeUpThrottling --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows";
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn webview_args_keep_wrys_defaults_and_stop_throttling() {
+        // One --disable-features: a second one would replace the first.
+        assert_eq!(WEBVIEW2_ARGS.matches("--disable-features=").count(), 1);
+        for f in [
+            "msWebOOUI",
+            "msPdfOOUI",
+            "msSmartScreenProtection",
+            "CalculateNativeWinOcclusion",
+        ] {
+            assert!(WEBVIEW2_ARGS.contains(f), "{f}");
+        }
+        assert!(WEBVIEW2_ARGS.contains("--disable-background-timer-throttling"));
+        assert!(!WEBVIEW2_ARGS.contains("  "), "{WEBVIEW2_ARGS:?}");
+    }
 
     #[test]
     fn portable_keeps_the_webview_profile_beside_the_data() {

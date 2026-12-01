@@ -8,7 +8,8 @@ import { colorOf, fontOf } from "./tree.ts";
 /** What a tab needs to be opened again (OpenTarget's shape, kept local so this
  *  module does not import a .svelte file). */
 export interface SavedTarget {
-  kind: "ssh" | "local" | "serial";
+  /** rdp / vnc: a desktop tab (DesktopPane). */
+  kind: "ssh" | "local" | "serial" | "rdp" | "vnc";
   nodeId?: string; host?: string; user?: string; port?: number;
   admin?: boolean;
 }
@@ -52,12 +53,12 @@ export function restorePlan(saved: Record<string, unknown>, nodes: Node[]): { ta
 
 function revive(t: SavedTab | null | undefined, nodes: Node[]): SavedTab | null {
   const o = t?.open;
-  if (!o || !["ssh", "local", "serial"].includes(o.kind) || o.admin) return null;
+  if (!o || !["ssh", "local", "serial", "rdp", "vnc"].includes(o.kind) || o.admin) return null;
   if (o.nodeId) {
     const n = nodes.find((x) => x.id === o.nodeId);
     if (!n || n.kind === "folder") return null;
     return { title: n.name, color: colorOf(nodes, n), font: fontOf(nodes, n), open: { kind: o.kind, nodeId: n.id } };
   }
-  if (o.kind === "ssh" && !o.host) return null;
+  if ((o.kind === "ssh" || o.kind === "rdp" || o.kind === "vnc") && !o.host) return null;
   return { title: typeof t.title === "string" && t.title ? t.title : o.kind, color: t.color, font: t.font, open: o };
 }

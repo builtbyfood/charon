@@ -13,7 +13,7 @@ renderer = "auto"               # DOM on Linux (WebKitGTK), WebGL elsewhere; or 
 [terminal]
 timestamps = false              # gutter with the time each line was printed ("time" switch in the status bar)
 trace_output = false            # diagnostics: log output emit/receive/paint times (also CHARON_TRACE_OUTPUT=1)
-copy_on_select = false          # Linux folks may want true
+copy_on_select = true           # selecting copies (PuTTY / MobaXterm); right-click menu or Settings → Terminal
 ctrl_c_copies_when_selected = true
 middle_click_paste = true
 right_click = "moba"            # "moba": copy selection / paste, Shift+right-click for the menu; "menu": always the menu
@@ -45,7 +45,7 @@ auto_send = false               # true: auto-send the saved password at a sudo/s
 [broadcast]                     # MultiExec (Ctrl+Shift+B)
 idle_off_minutes = 10           # broadcast switches itself off after this long without input; 0 = never
 confirm = true                  # Enter on a command starting with one of these asks first while broadcasting
-confirm_prefixes = ["rm", "dd", "mkfs", "shutdown", "reboot", "poweroff", "halt", "systemctl stop"]
+confirm_prefixes = ["rm", "dd", "mkfs", "shutdown", "reboot", "poweroff", "halt", "systemctl stop", "systemctl disable", "kill", "Remove-Item", "Stop-Computer", "Restart-Computer", "Stop-Process", "Set-ExecutionPolicy", "Invoke-Expression", "Format-Volume"]  # Agent tabs: these always ask too
 
 [local]
 credential = ""                 # vault entry whose password the bare Local shell offers to sudo (Unix); saved local nodes use their own credential
@@ -60,10 +60,18 @@ jump_keys = ["Ctrl+Up", "Ctrl+Down"]
 sidebar_width = 260             # dragged splitter writes back here
 restore_tabs = true             # reopen the tabs that were open at quit
 
+[flags]
+enabled = true                  # flag picker popup while typing `cmd -…`; "flags" switch in the status bar
+
 [docs]
 tldr_offline = true
 remote_man = true
 tip_of_the_day = true
+
+[agents]
+enabled = false                 # Round 5: Agents sidebar tab (Claude Code sessions), Settings -> Agents
+claude_path = ""                # empty = claude on PATH (or ~/.local/bin)
+always_ask = true               # headless: broadcast.confirm_prefixes, sudo, | sh, writes outside the project always ask
 
 [mcp]
 enabled = false                 # phase 3

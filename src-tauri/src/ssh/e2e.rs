@@ -184,3 +184,87 @@ async fn connect_run_sftp_and_sudo_sftp() {
         "no second password prompt"
     );
 }
+
+/// Round 6: a local (-L) and a dynamic (-D, SOCKS5) forward through the real
+/// sshd, both to the server's own sshd on 127.0.0.1:22 (it answers first with
+/// its banner, so no extra service is needed in the container).
+#[tokio::test]
+async fn local_and_socks_forwards_through_sshd() {
+    use crate::forwards::run::{Forwards, State};
+    use crate::forwards::{Forward, Kind};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let Some(t) = target() else {
+        eprintln!("CHARON_E2E_SSH not set: forward end-to-end test skipped");
+        return;
+    };
+    let config = Arc::new(client::Config::default());
+    let mut h = client::connect(config, (t.host.as_str(), t.port), AnyKey)
+        .await
+        .expect("connect");
+    authenticate(&mut h, &t.user, &t.host, &Auth::Password(t.pass.clone()))
+        .await
+        .expect("password auth");
+    let tunnels = Arc::new(super::forward::SshTunnels {
+        handle: Arc::new(tokio::sync::Mutex::new(h)),
+        routes: Default::default(),
+    });
+    let fwd = |id: &str, kind| Forward {
+        id: id.into(),
+        kind,
+        bind: "127.0.0.1".into(),
+        port: 0,
+        host: "127.0.0.1".into(),
+        host_port: 22,
+        auto: true,
+    };
+    let fw = Forwards::default();
+    fw.open_session(
+        "e2e",
+        tunnels,
+        vec![fwd("l", Kind::Local), fwd("d", Kind::Dynamic)],
+        vec![],
+    );
+    let port = |id: &str| {
+        fw.list("e2e")
+            .into_iter()
+            .find(|r| r.forward.id == id && r.state == State::Up)
+            .and_then(|r| r.bound_port)
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while port("l").is_none() || port("d").is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "forwards did not come up: {:?}",
+            fw.list("e2e")
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let banner = |mut s: tokio::net::TcpStream| async move {
+        let mut b = [0u8; 8];
+        s.read_exact(&mut b).await.expect("banner");
+        b
+    };
+    let l = tokio::net::TcpStream::connect(("127.0.0.1", port("l").unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(&banner(l).await, b"SSH-2.0-");
+
+    let mut d = tokio::net::TcpStream::connect(("127.0.0.1", port("d").unwrap()))
+        .await
+        .unwrap();
+    let mut req = vec![5, 1, 0, 5, 1, 0, 3, 9];
+    req.extend_from_slice(b"localhost");
+    req.extend_from_slice(&22u16.to_be_bytes());
+    d.write_all(&req).await.unwrap();
+    let mut back = [0u8; 12];
+    d.read_exact(&mut back).await.unwrap();
+    assert_eq!(back[3], 0, "SOCKS5 CONNECT succeeded");
+    assert_eq!(&banner(d).await, b"SSH-2.0-");
+    let r = fw
+        .list("e2e")
+        .into_iter()
+        .find(|r| r.forward.id == "l")
+        .unwrap();
+    assert!(r.bytes_in >= 8, "{r:?}");
+    fw.close_session("e2e");
+}

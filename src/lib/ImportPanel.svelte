@@ -13,7 +13,8 @@
       hint: isWindows ? "HKCU\\Software\\SimonTatham\\PuTTY\\Sessions" : "~/.putty/sessions/",
       browse: isWindows ? undefined : { directory: true },
     },
-    { kind: "mobaxterm", label: "MobaXterm", hint: "pick a .mxtsessions file", browse: { ext: ["mxtsessions"] }, needsPath: true },
+    { kind: "mobaxterm", label: "MobaXterm", hint: "pick a .mxtsessions file (SSH, RDP and VNC sessions)", browse: { ext: ["mxtsessions"] }, needsPath: true },
+    { kind: "rdm", label: "Remote Desktop Manager", hint: "pick an .rdm export (RDP, VNC and SSH entries; no passwords)", browse: { ext: ["rdm", "xml"] }, needsPath: true },
   ];
 
   let busy = $state<ImportKind | null>(null);

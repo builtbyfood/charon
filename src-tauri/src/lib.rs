@@ -1,13 +1,17 @@
 //! Charon backend. Tauri commands live in `commands.rs`; everything else is plain Rust
 //! so it can be unit-tested and later reused by the MCP server without the UI.
 
+pub mod agents;
 pub mod bisect;
+pub mod bridge;
 pub mod broadcast;
 pub mod clipboard;
 pub mod commands;
 pub mod connections;
+pub mod desktop;
 pub mod docs;
 pub mod fonts;
+pub mod forwards;
 pub mod hidden;
 pub mod hostkeys;
 pub mod import;
@@ -49,6 +53,14 @@ pub struct AppState {
     pub open_tabs: opentabs::OpenTabs,
     /// MultiExec roles per window, for MCP list_sessions (`broadcast.rs`).
     pub broadcast: broadcast::Roles,
+    /// RDP/VNC tabs' WebSocket bridge, started on first use (`desktop/open.rs`).
+    pub bridge: tokio::sync::OnceCell<Arc<bridge::Bridge>>,
+    /// Accepted RDP / VeNCrypt certificates (`data/known_certs.json`).
+    pub certs: Arc<desktop::CertStore>,
+    /// Claude Code sessions Charon is running (Round 5, `agents/`).
+    pub agents: agents::live::Agents,
+    /// Port forwards of the SSH sessions (Round 6, `forwards/`).
+    pub forwards: forwards::run::Forwards,
 }
 
 /// The main window (label "main"), as tauri.conf.json used to declare it.
@@ -63,6 +75,10 @@ fn main_window(
             .min_inner_size(800.0, 500.0);
     if let Some(dir) = webview_dir {
         w = w.data_directory(dir);
+    }
+    #[cfg(windows)]
+    {
+        w = w.additional_browser_args(paths::WEBVIEW2_ARGS);
     }
     w.build()?;
     Ok(())
@@ -197,6 +213,7 @@ pub fn run() {
                 &paths.data_dir,
             )));
             let open_tabs = opentabs::OpenTabs::new(&paths.data_dir);
+            let certs = Arc::new(desktop::CertStore::new(&paths.data_dir));
             repaint::configure(&profile.read().unwrap().terminal.linux_repaint);
             #[cfg(target_os = "linux")]
             if !bisect::has("norepaint") {
@@ -215,7 +232,12 @@ pub fn run() {
                 sudo_fs: tokio::sync::Mutex::new(std::collections::HashMap::new()),
                 mcp: Arc::new(mcp::McpState::default()),
                 tab_stash: tabmove::Stash::default(),
+                bridge: tokio::sync::OnceCell::new(),
+                certs,
+                agents: Default::default(),
+                forwards: Default::default(),
             });
+            agents::live::sweep_settings(&app.state::<AppState>().paths.data_dir.join("agents"));
             // The main window is built here, not in tauri.conf.json, so it can be given
             // the webview profile dir (portable: data/webview) on every platform that
             // supports one (WebView2, WebKitGTK; macOS's WKWebView has no such option).
@@ -291,6 +313,7 @@ pub fn run() {
             commands::mcp_answer,
             commands::mcp_config,
             commands::mcp_log,
+            commands::mcp_session_tier,
             commands::file_read,
             commands::file_write,
             commands::ssh_hostkey_answer,
@@ -317,6 +340,31 @@ pub fn run() {
             commands::repaint_poke,
             commands::log_frontend,
             commands::clipboard_write,
+            commands::desktop_connect,
+            commands::desktop_cert_answer,
+            commands::desktop_revoke,
+            commands::desktop_files_list,
+            commands::desktop_file_read,
+            commands::desktop_save_target,
+            commands::desktop_file_write,
+            commands::agents_list,
+            commands::agents_version,
+            commands::agent_start,
+            commands::agent_prompt,
+            commands::agent_interrupt,
+            commands::forwards_list,
+            commands::forward_start,
+            commands::forward_stop,
+            commands::forward_add_adhoc,
+            commands::forward_remove,
+            commands::forwards_parse_quick,
+            commands::forward_parse,
+            commands::agents_auth,
+            commands::agent_revoke,
+            commands::agent_stop,
+            commands::agent_transcript,
+            commands::agent_terminal,
+            commands::agent_terminal_closed,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Charon")
@@ -325,6 +373,7 @@ pub fn run() {
             if let tauri::RunEvent::ExitRequested { .. } = e {
                 if let Some(s) = app.try_state::<AppState>() {
                     s.open_tabs.quitting();
+                    agents::app::stop_all(&s);
                 }
             }
         });

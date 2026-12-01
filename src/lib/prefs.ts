@@ -16,6 +16,8 @@ export interface Prefs {
   /** What Settings → Terminal says: "auto" (default) or one of the renderers. */
   rendererSetting: RendererSetting;
   copyOnSelect: boolean;
+  /** The flag picker popup (profile flags.enabled). */
+  flagPicker: boolean;
   ctrlCCopiesWhenSelected: boolean;
   middleClickPaste: boolean;
   /** "moba": right-click copies the selection or pastes; Shift+right-click opens the menu. "menu": always the menu. */
@@ -62,7 +64,8 @@ export const DEFAULTS: Prefs = {
   scrollback: 50000,
   renderer: resolveRenderer("auto"),
   rendererSetting: "auto",
-  copyOnSelect: false,
+  copyOnSelect: true,
+  flagPicker: true,
   ctrlCCopiesWhenSelected: true,
   middleClickPaste: true,
   rightClick: "moba",
@@ -87,7 +90,8 @@ export function prefsFromProfile(p: Profile): Prefs {
     scrollback: clamp(p.appearance.scrollback, 0, 1_000_000, DEFAULTS.scrollback),
     renderer: resolveRenderer(rendererSetting(p.appearance.renderer)),
     rendererSetting: rendererSetting(p.appearance.renderer),
-    copyOnSelect: !!p.terminal.copy_on_select,
+    copyOnSelect: p.terminal.copy_on_select !== false,
+    flagPicker: p.flags?.enabled !== false,
     ctrlCCopiesWhenSelected: p.terminal.ctrl_c_copies_when_selected !== false,
     middleClickPaste: p.terminal.middle_click_paste !== false,
     rightClick: p.terminal.right_click === "menu" ? "menu" : "moba",

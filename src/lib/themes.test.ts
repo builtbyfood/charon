@@ -23,6 +23,9 @@ test("text is legible on every surface (WCAG)", () => {
       assert.ok(contrast(t.ui[k], t.ui["bg-raised"]) >= 3, `${t.id} ${k} on bg-raised`);
     }
     assert.ok(contrast(t.ui["on-accent"], t.ui.accent) >= 4.5, `${t.id} on-accent`);
+    assert.ok(contrast(t.ui["on-mcp"], t.ui.mcp) >= 4.5, `${t.id} MCP bar text`);
+    // The tab's MCP dot sits on the tab strip.
+    assert.ok(contrast(t.ui.mcp, t.ui.bg) >= 3 && contrast(t.ui.mcp, t.ui["bg-raised"]) >= 3, `${t.id} MCP dot`);
     assert.ok(contrast(t.term.foreground, t.term.background) >= 7, `${t.id} terminal text`);
     // Coloured output (ls, git, compiler errors) must read on the terminal background,
     // except black-on-dark / bright-white-on-light which are meant to be subtle.

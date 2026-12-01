@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="utf-8"?>
+<RDMExport xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <Connections>
+    <Connection>
+      <ConnectionType>Group</ConnectionType>
+      <Group>Servers</Group>
+      <ID>0b0d3d5e-0000-4000-8000-000000000001</ID>
+      <Name>Servers</Name>
+    </Connection>
+    <Connection>
+      <ConnectionType>RDPConfigured</ConnectionType>
+      <Group>Servers\Prod</Group>
+      <ID>0b0d3d5e-0000-4000-8000-000000000002</ID>
+      <Name>dc01</Name>
+      <Url>dc01.corp.example</Url>
+      <RDP>
+        <Domain>CORP</Domain>
+        <UserName>alice</UserName>
+        <NetworkLevelAuthentication>true</NetworkLevelAuthentication>
+        <SafePassword>AAAAencryptedAAAA</SafePassword>
+      </RDP>
+    </Connection>
+    <Connection>
+      <ConnectionType>RDPConfigured</ConnectionType>
+      <ID>0b0d3d5e-0000-4000-8000-000000000003</ID>
+      <Name>jump box &amp; tools</Name>
+      <Url>10.20.0.7:3390</Url>
+      <UserName>ops</UserName>
+    </Connection>
+    <Connection>
+      <ConnectionType>VNC</ConnectionType>
+      <Group>Lab</Group>
+      <ID>0b0d3d5e-0000-4000-8000-000000000004</ID>
+      <Name>fedora console</Name>
+      <Url>fedora.lab</Url>
+      <VNC>
+        <Port>5901</Port>
+      </VNC>
+    </Connection>
+    <Connection>
+      <ConnectionType>SSHShell</ConnectionType>
+      <Group>Lab</Group>
+      <ID>0b0d3d5e-0000-4000-8000-000000000005</ID>
+      <Name>router</Name>
+      <Terminal>
+        <Host>router.lab</Host>
+        <HostPort>2222</HostPort>
+        <Username>admin</Username>
+      </Terminal>
+    </Connection>
+    <Connection>
+      <ConnectionType>WebBrowser</ConnectionType>
+      <ID>0b0d3d5e-0000-4000-8000-000000000006</ID>
+      <Name>wiki</Name>
+      <Url>https://wiki.example</Url>
+    </Connection>
+    <Connection>
+      <ConnectionType>RDPConfigured</ConnectionType>
+      <ID>0b0d3d5e-0000-4000-8000-000000000007</ID>
+      <Name>no host</Name>
+    </Connection>
+  </Connections>
+</RDMExport>

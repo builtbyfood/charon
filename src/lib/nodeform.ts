@@ -1,7 +1,8 @@
 // NodeEditor's form model ⇄ Settings. Pure so it can be unit-tested: every
 // field the store returns as null must come back as "inherit" ("" in the form)
 // and go out as undefined, never as a stringified "null" or a flipped boolean.
-import type { Kind, Settings, SerialSettings } from "./api";
+import type { DesktopSettings, DriveShare, Kind, ResizeMode, Settings, SerialSettings } from "./api";
+import { forwardSettings, rowFrom, type FwdRow } from "./forwards.ts";
 
 /** Strings for text inputs and selects; "" = inherit / unset. */
 export interface NodeForm {
@@ -12,6 +13,13 @@ export interface NodeForm {
   serialPort: string; baud: string; dataBits: string; parity: string; stopBits: string;
   /** Terminal font for this connection; "" / undefined = inherit (folder, then profile). */
   font: string; fontSize: number | undefined;
+  /** RDP/VNC: "" = inherit. */
+  domain: string; resize: "" | ResizeMode; width: string; height: string; viewOnly: "" | "true" | "false";
+  /** RDP shared folders; null = inherit, [] = none here. */
+  drives: DriveShare[] | null;
+  /** SSH / folder: this node's own port forwards, and inherited ones switched off. */
+  forwards: FwdRow[];
+  forwardsOff: string[];
 }
 
 export function formFromSettings(s: Settings): NodeForm {
@@ -38,7 +46,33 @@ export function formFromSettings(s: Settings): NodeForm {
     stopBits: String(s.serial?.stop_bits ?? 1),
     font: s.font ?? "",
     fontSize: s.font_size ?? undefined,
+    domain: s.desktop?.domain ?? "",
+    resize: s.desktop?.resize ?? "",
+    width: s.desktop?.width ? String(s.desktop.width) : "",
+    height: s.desktop?.height ? String(s.desktop.height) : "",
+    viewOnly: s.desktop?.view_only == null ? "" : s.desktop.view_only ? "true" : "false",
+    drives: s.desktop?.drives == null ? null : s.desktop.drives.map((d) => ({ name: d.name, path: d.path, read_only: d.read_only === true })),
+    forwards: (s.forwards ?? []).map(rowFrom),
+    forwardsOff: [...(s.forwards_off ?? [])],
   };
+}
+
+/** Shared folders as the backend wants them, or what is wrong. */
+export function checkDrives(list: DriveShare[]): DriveShare[] | string {
+  const out: DriveShare[] = [];
+  const seen = new Set<string>();
+  for (const d of list) {
+    const name = d.name.trim(), path = d.path.trim();
+    if (!name && !path) continue; // an empty row
+    if (!path) return `shared folder "${name}" needs a folder`;
+    if (!name) return `the shared folder ${path} needs a name`;
+    if (name.length > 32 || /[<>:"/\\|?*]/.test(name)) return `drive name "${name}": up to 32 characters, none of < > : " / \\ | ? *`;
+    if (seen.has(name.toLowerCase())) return `two shared folders are both called "${name}"`;
+    seen.add(name.toLowerCase());
+    out.push({ name, path, ...(d.read_only ? { read_only: true } : {}) });
+  }
+  if (out.length > 8) return "at most 8 shared folders";
+  return out;
 }
 
 export type FormResult = { ok: true; settings: Settings } | { ok: false; error: string };
@@ -46,7 +80,9 @@ export type FormResult = { ok: true; settings: Settings } | { ok: false; error: 
 /** Validate and convert; fields the node kind does not use are dropped. */
 export function settingsFromForm(f: NodeForm, kind: Kind): FormResult {
   const isFolder = kind === "folder", isLocal = kind === "local", isSerial = kind === "serial";
-  const isSsh = !isFolder && !isLocal && !isSerial;
+  const isDesktop = kind === "rdp" || kind === "vnc";
+  const isSsh = !isFolder && !isLocal && !isSerial && !isDesktop;
+  const isTerminal = !isDesktop;
 
   let serial: SerialSettings | undefined;
   if (isSerial) {
@@ -63,10 +99,42 @@ export function settingsFromForm(f: NodeForm, kind: Kind): FormResult {
   const p = f.port.trim() === "" ? undefined : Number(f.port);
   if (p !== undefined && (!Number.isInteger(p) || p < 1 || p > 65535)) return { ok: false, error: "port must be 1–65535" };
   const tagList = f.tags.split(",").map((t) => t.trim()).filter(Boolean);
+  let desktop: DesktopSettings | undefined;
+  if (isDesktop || isFolder) {
+    const dim = (v: string, what: string): number | undefined | string => {
+      if (!v.trim()) return undefined;
+      const n = Number(v);
+      return Number.isInteger(n) && n >= 200 && n <= 8192 ? n : `${what} must be 200–8192`;
+    };
+    const w = dim(f.width, "width"), h = dim(f.height, "height");
+    if (typeof w === "string") return { ok: false, error: w };
+    if (typeof h === "string") return { ok: false, error: h };
+    if (isDesktop && f.resize === "fixed" && (w === undefined || h === undefined)) return { ok: false, error: "a fixed size needs width and height" };
+    let drives: DriveShare[] | undefined;
+    if (kind !== "vnc" && f.drives !== null) {
+      const c = checkDrives(f.drives);
+      if (typeof c === "string") return { ok: false, error: c };
+      drives = c;
+    }
+    const d: DesktopSettings = {
+      domain: kind !== "vnc" ? f.domain.trim() || undefined : undefined,
+      resize: f.resize || undefined,
+      width: w, height: h,
+      view_only: kind !== "rdp" && f.viewOnly !== "" ? f.viewOnly === "true" : undefined,
+      drives,
+    };
+    if (Object.values(d).some((v) => v !== undefined)) desktop = d;
+  }
   const startupList = f.startup.split("\n").map((l) => l.trimEnd()).filter(Boolean);
+  let fwd: Pick<Settings, "forwards" | "forwards_off"> = {};
+  if (isSsh || isFolder) {
+    const r = forwardSettings(f.forwards ?? [], f.forwardsOff ?? []);
+    if (typeof r === "string") return { ok: false, error: r };
+    fwd = r;
+  }
 
   const settings: Settings = {
-    host: isSsh ? f.host.trim() || undefined : undefined,
+    host: isSsh || isDesktop ? f.host.trim() || undefined : undefined,
     shell: isLocal ? f.shell.trim() || undefined : undefined,
     cwd: isLocal ? f.cwd.trim() || undefined : undefined,
     remote_shell: isSsh || isFolder ? f.remoteShell.trim() || undefined : undefined,
@@ -77,13 +145,15 @@ export function settingsFromForm(f: NodeForm, kind: Kind): FormResult {
     jump_host: f.jump.trim() || undefined,
     color: f.color || undefined,
     tags: tagList.length ? tagList : undefined,
-    startup: startupList.length ? startupList : undefined,
-    shell_integration: f.shellInt === "" ? undefined : f.shellInt === "true",
+    startup: isTerminal && startupList.length ? startupList : undefined,
+    shell_integration: !isTerminal || f.shellInt === "" ? undefined : f.shellInt === "true",
     mcp_tier: (f.mcp || undefined) as Settings["mcp_tier"],
     // Only meaningful at the trusted tier; store true, else inherit/unset.
     mcp_sudo: f.mcpSudo ? true : undefined,
-    font: f.font.trim() || undefined,
-    font_size: f.fontSize && f.fontSize >= 6 && f.fontSize <= 40 ? Math.round(f.fontSize) : undefined,
+    font: isTerminal ? f.font.trim() || undefined : undefined,
+    font_size: isTerminal && f.fontSize && f.fontSize >= 6 && f.fontSize <= 40 ? Math.round(f.fontSize) : undefined,
+    desktop,
+    ...fwd,
   };
   return { ok: true, settings };
 }

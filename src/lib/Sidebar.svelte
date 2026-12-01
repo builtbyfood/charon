@@ -5,17 +5,22 @@
     type Node, type SecretKind, type SecretMeta, type VaultStatus,
   } from "./api";
   import { inheritedSettings, colorOf, fontOf } from "./tree";
+  import { forwardBadge } from "./forwards";
   import type { SessionFont } from "./prefs";
   import NodeEditor from "./NodeEditor.svelte";
   import ImportPanel from "./ImportPanel.svelte";
   import DocsPanel from "./DocsPanel.svelte";
+  import AgentsPanel from "./AgentsPanel.svelte";
+  import type { AgentStartOpts } from "./api";
   import ContextMenu from "./ContextMenu.svelte";
 
-  let { onopen, onbroadcast, onquick, onlocal, oneditor, onmcp, onsettings, docsView = $bindable(false), docsCommand, docsSession, vault, onunlock }: {
+  let { onopen, onbroadcast, onquick, onlocal, oneditor, onmcp, onsettings, docsView = $bindable(false), docsCommand, docsSession, vault, onunlock,
+    agentsOn = false, agentsView = $bindable(false), onagentheadless, onagentwatch, onagentterminal, onagentshow }: {
     onopen: (n: Node, color?: string, font?: SessionFont) => void;
     /** "Broadcast to folder": every host under the folder (nested too), in tree order. */
     onbroadcast?: (hosts: { node: Node; color?: string; font?: SessionFont }[]) => void;
-    onquick: (t: string) => void;
+    /** Resolves with what's wrong with the line, if anything. */
+    onquick: (t: string) => void | Promise<string | void>;
     onlocal: (admin?: boolean) => void;
     oneditor: () => void;
     onmcp: () => void;
@@ -25,11 +30,21 @@
     docsSession: string | null;
     vault: VaultStatus | null;
     onunlock: () => void;
+    /** Round 5: the Agents tab (profile agents.enabled) and what its actions open. */
+    agentsOn?: boolean;
+    agentsView?: boolean;
+    onagentheadless?: (opts: AgentStartOpts, title: string, sessionId?: string) => void;
+    onagentwatch?: (sessionId: string, cwd: string, title: string) => void;
+    onagentterminal?: (opts: AgentStartOpts, title: string) => void;
+    onagentshow?: (liveId: string) => void;
   } = $props();
+  /** Sessions waiting on the user (shown on the Agents tab). */
+  let agentsWaiting = $state(0);
 
   let nodes = $state<Node[]>([]);
   let filter = $state("");
   let quick = $state("");
+  let quickError = $state("");
   let collapsed = $state<Set<string>>(new Set());
 
   // Credentials section.
@@ -138,6 +153,11 @@
   }
 </script>
 
+{#snippet fwdBadge(n: Node)}
+  {@const b = forwardBadge(nodes, n)}
+  {#if b}<span class="fwdtag" class:inh={b === "inherited"} title={b === "own" ? "Has port forwards" : "Port forwards from its folder"}>⇄</span>{/if}
+{/snippet}
+
 {#snippet tree(pid: string | null, depth: number)}
   {#each children(pid) as n (n.id)}
     <div class="row" style:padding-left="{8 + depth * 14}px" style:--c={inheritedColor(n) ?? "var(--line)"}>
@@ -145,6 +165,7 @@
         <button class="name folder" onclick={() => toggle(n.id)}
           oncontextmenu={(e) => { e.preventDefault(); folderMenu = { x: e.clientX, y: e.clientY, node: n }; }}>
           <span class="chev" class:closed={collapsed.has(n.id)}>▾</span>{n.name}
+          {@render fwdBadge(n)}
         </button>
         <span class="acts">
           {#if onbroadcast}<button title="Broadcast to folder: open every host in it and tick them for broadcast input" onclick={() => broadcastFolder(n)}>⇶</button>{/if}
@@ -159,9 +180,9 @@
           ? (eff.shell ?? "local shell")
           : n.kind === "serial"
           ? `${eff.serial?.port ?? "?"} ${eff.serial?.baud ?? 9600}`
-          : `${eff.user ? eff.user + "@" : ""}${eff.host ?? ""}${eff.port && eff.port !== 22 ? ":" + eff.port : ""}`}
+          : `${eff.user ? eff.user + "@" : ""}${eff.host ?? ""}${eff.port && eff.port !== (n.kind === "rdp" ? 3389 : n.kind === "vnc" ? 5900 : 22) ? ":" + eff.port : ""}`}
         <button class="name host" title="{n.name}  {target}" onclick={() => onopen(n, inheritedColor(n), fontOf(nodes, n))}>
-          <span class="swatch"></span><span class="label">{n.name}</span>
+          <span class="swatch"></span><span class="label">{n.name}</span>{#if n.kind === "rdp" || n.kind === "vnc"}<span class="kindtag">{n.kind}</span>{/if}{@render fwdBadge(n)}
           <span class="dim">{target}</span>
         </button>
         <span class="acts">
@@ -178,14 +199,29 @@
 
 <aside>
   <div class="tabs">
-    <button class:sel={!docsView} onclick={() => (docsView = false)}>Connections</button>
-    <button class:sel={docsView} onclick={() => (docsView = true)} title="Docs for the command you're typing (Ctrl+Shift+D)">Docs</button>
+    <button class:sel={!docsView && !(agentsOn && agentsView)} onclick={() => { docsView = false; agentsView = false; }}>Connections</button>
+    <button class:sel={docsView && !(agentsOn && agentsView)} onclick={() => { docsView = true; agentsView = false; }} title="Docs for the command you're typing (Ctrl+Shift+D)">Docs</button>
+    {#if agentsOn}
+      <button class:sel={agentsView} class:attn={agentsWaiting > 0} onclick={() => (agentsView = true)}
+        title={agentsWaiting ? `${agentsWaiting} Claude Code session${agentsWaiting === 1 ? "" : "s"} waiting for you` : "Claude Code sessions"}>Agents{agentsWaiting ? ` (${agentsWaiting})` : ""}</button>
+    {/if}
   </div>
-  {#if docsView}
+  {#if agentsOn}
+    <!-- Kept mounted while hidden, so its badges (and the waiting count) stay live. -->
+    <div class="agentswrap" style:display={agentsView ? "flex" : "none"}>
+      <AgentsPanel onheadless={(o, t, s) => onagentheadless?.(o, t, s)} onwatch={(s, c, t) => onagentwatch?.(s, c, t)}
+        onterminal={(o, t) => onagentterminal?.(o, t)} onshow={(id) => onagentshow?.(id)} onattention={(n) => (agentsWaiting = n)} />
+    </div>
+  {/if}
+  {#if agentsOn && agentsView}
+    <!-- the Agents panel above -->
+  {:else if docsView}
     <DocsPanel command={docsCommand} session={docsSession} />
   {:else}
-  <form class="quick" onsubmit={(e) => { e.preventDefault(); if (quick) { onquick(quick); quick = ""; } }}>
-    <input placeholder="user@host:port  ↵ to connect" bind:value={quick} spellcheck="false" />
+  <form class="quick" onsubmit={async (e) => { e.preventDefault(); if (!quick) return; const err = await onquick(quick); if (err) quickError = err; else { quick = ""; quickError = ""; } }}>
+    <input placeholder="user@host:port  ↵ to connect" bind:value={quick} spellcheck="false" oninput={() => (quickError = "")}
+      title="user@host[:port], optionally followed by -L 8443:host:443, -R 2222:127.0.0.1:22, -D 1080" />
+    {#if quickError}<div class="qerr">{quickError}</div>{/if}
   </form>
   <input class="filter" placeholder="Filter by name, host, tag" bind:value={filter} spellcheck="false" />
   <div class="tree">
@@ -296,8 +332,11 @@
   .tabs { display: flex; gap: 2px; padding: 4px 6px 0; }
   .tabs button { flex: 1; border: 0; background: transparent; color: var(--fg-dim); padding: 4px; border-bottom: 2px solid transparent; }
   .tabs button.sel { color: var(--fg); border-bottom-color: var(--accent); }
+  .tabs button.attn { color: var(--warn); }
+  .agentswrap { flex: 1; min-height: 0; flex-direction: column; }
 
   aside { display: flex; flex-direction: column; background: var(--bg-raised); border-right: 1px solid var(--line); min-height: 0; }
+  .qerr { color: var(--danger); font-size: 11px; padding-top: 3px; white-space: pre-wrap; }
   .quick { padding: 6px; } .quick input, .filter { width: 100%; font-family: var(--font-mono); font-size: 12px; }
   .filter { margin: 0 6px 6px; width: calc(100% - 12px); }
   .tree { flex: 1; overflow: auto; }
@@ -325,6 +364,9 @@
   .creds li:hover { background: var(--bg); }
   .creds li button { visibility: hidden; padding: 0 5px; border: 0; background: transparent; color: var(--fg-dim); }
   .creds li:hover button { visibility: visible; }
+  .fwdtag { font-size: 11px; color: var(--accent); margin-left: 4px; flex: none; }
+  .fwdtag.inh { color: var(--fg-dim); }
+  .kindtag { font-family: var(--font-mono); font-size: 9px; text-transform: uppercase; color: var(--fg-dim); border: 1px solid var(--line); border-radius: 3px; padding: 0 3px; margin-left: 4px; flex: none; }
   .creds .kind { font-family: var(--font-mono); font-size: 10px; color: var(--fg-dim); width: 22px; }
   .creds .cname { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .creds .edit { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; padding: 2px 0 4px; }

@@ -30,7 +30,12 @@ pub async fn handle_message(app: &tauri::AppHandle, mcp: &McpShared, body: &str)
     let is_notification = req.id.is_none();
     let state = app.state::<AppState>();
     let resp = match req.method.as_str() {
-        "initialize" => rpc::Response::ok(req.id, rpc::initialize_result()),
+        "initialize" => {
+            if let Some(name) = rpc::client_name(&req.params) {
+                *mcp.client.lock().unwrap() = Some(name);
+            }
+            rpc::Response::ok(req.id, rpc::initialize_result())
+        }
         "notifications/initialized" | "notifications/cancelled" => return None,
         "ping" => rpc::Response::ok(req.id, json!({})),
         "tools/list" => rpc::Response::ok(req.id, json!({ "tools": tools::tool_specs() })),
@@ -46,6 +51,8 @@ pub async fn handle_message(app: &tauri::AppHandle, mcp: &McpShared, body: &str)
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
+            let client = mcp.client.lock().unwrap().clone();
+            super::announce_start(app, client.as_deref(), &name, &args);
             let result = tools::call(&state, mcp, &name, args).await;
             rpc::Response::ok(req.id, result)
         }
@@ -195,11 +202,65 @@ pub async fn post(port: u16, token: &str, body: &str) -> anyhow::Result<Option<S
     sock.write_all(req.as_bytes()).await?;
     let mut resp = Vec::new();
     sock.read_to_end(&mut resp).await?;
-    let text = String::from_utf8_lossy(&resp);
-    match text.split_once("\r\n\r\n") {
-        Some((_, b)) if !b.is_empty() => Ok(Some(b.to_string())),
-        _ => Ok(None),
+    parse_response(&String::from_utf8_lossy(&resp))
+}
+
+/// An HTTP response from the app → its JSON-RPC body (None = no body: a
+/// notification). Anything but a 2xx with a JSON body is an error carrying the
+/// status and body: a 401 after a token change used to be passed on as a
+/// non-JSON line, which the MCP client could only report as "Tool execution failed".
+pub fn parse_response(text: &str) -> anyhow::Result<Option<String>> {
+    let (head, body) = text
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| anyhow::anyhow!("no HTTP response from Charon"))?;
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .ok_or_else(|| anyhow::anyhow!("bad HTTP status line from Charon"))?;
+    let body = body.trim();
+    if status == 401 {
+        anyhow::bail!("Charon refused the MCP token (it changes when the app restarts or the token is regenerated; the proxy re-reads it, so retrying should work): {body}");
     }
+    if !(200..300).contains(&status) {
+        anyhow::bail!("Charon answered HTTP {status}: {body}");
+    }
+    if body.is_empty() {
+        return Ok(None);
+    }
+    serde_json::from_str::<serde_json::Value>(body).map_err(|e| {
+        anyhow::anyhow!(
+            "Charon sent a reply that is not JSON ({e}): {}",
+            body.chars().take(200).collect::<String>()
+        )
+    })?;
+    Ok(Some(body.to_string()))
 }
 
 pub type SharedApp = Arc<tauri::AppHandle>;
+
+#[cfg(test)]
+mod post_tests {
+    use super::parse_response;
+
+    #[test]
+    fn statuses_and_bodies() {
+        let ok = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"jsonrpc\":\"2.0\"}";
+        assert_eq!(
+            parse_response(ok).unwrap().as_deref(),
+            Some("{\"jsonrpc\":\"2.0\"}")
+        );
+        assert_eq!(
+            parse_response("HTTP/1.1 202 Accepted\r\n\r\n").unwrap(),
+            None
+        );
+        let e = parse_response("HTTP/1.1 401 Unauthorized\r\n\r\nbad or missing bearer token")
+            .unwrap_err();
+        assert!(e.to_string().contains("refused the MCP token"), "{e}");
+        let e = parse_response("HTTP/1.1 500 Internal Server Error\r\n\r\noops").unwrap_err();
+        assert!(e.to_string().contains("HTTP 500: oops"), "{e}");
+        assert!(parse_response("HTTP/1.1 200 OK\r\n\r\nnot json").is_err());
+        assert!(parse_response("garbage").is_err());
+    }
+}

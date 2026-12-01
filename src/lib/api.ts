@@ -3,8 +3,11 @@ import { invoke, Channel } from "@tauri-apps/api/core";
 import { listen, emit, emitTo, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { OrderedWriter } from "./writeq";
+import type { McpCallEvent } from "./mcpactivity";
+import { b64utf8, type LocalEntry } from "./rdpfiles";
 
-export type Kind = "folder" | "ssh" | "serial" | "local" | "rdp";
+export type Kind = "folder" | "ssh" | "serial" | "local" | "rdp" | "vnc";
+export const isDesktopKind = (k: string | undefined | null): k is "rdp" | "vnc" => k === "rdp" || k === "vnc";
 
 export interface Settings {
   host?: string; port?: number; user?: string; credential?: string;
@@ -20,6 +23,51 @@ export interface Settings {
   serial?: SerialSettings;
   /** Terminal font for this connection (inherits through folders; unset = the profile's). */
   font?: string; font_size?: number;
+  /** RDP/VNC nodes (inherits per field). */
+  desktop?: DesktopSettings;
+  /** SSH port forwards (Round 6); merged with the folder's by id. */
+  forwards?: Forward[];
+  /** Ids of inherited forwards switched off here. */
+  forwards_off?: string[];
+}
+
+/** A port forward: -L local, -R remote, -D dynamic (SOCKS5). */
+export type ForwardKind = "local" | "remote" | "dynamic";
+export interface Forward {
+  id: string; kind: ForwardKind;
+  /** Listen address (this machine for local/dynamic, the server for remote); 127.0.0.1 by default. */
+  bind: string; port: number;
+  /** Where connections go (not dynamic). */
+  host: string; host_port: number;
+  /** Starts with the session, and again after a reconnect. */
+  auto: boolean;
+}
+/** A running session's forward (the tab's ⇄ popover). */
+export interface ForwardStatus extends Forward {
+  adhoc: boolean;
+  state: "stopped" | "starting" | "up" | "error";
+  error: string | null; note: string | null; last_error: string | null;
+  connections: number; bytes_in: number; bytes_out: number;
+  bound_port: number | null; label: string; url: string | null; exposes: boolean;
+}
+export const forwardsList = (session: string) => invoke<ForwardStatus[]>("forwards_list", { session });
+export const forwardStart = (session: string, id: string) => invoke<ForwardStatus>("forward_start", { session, id });
+export const forwardStop = (session: string, id: string) => invoke<ForwardStatus>("forward_stop", { session, id });
+export const forwardAddAdhoc = (session: string, forward: Forward) => invoke<ForwardStatus>("forward_add_adhoc", { session, forward });
+export const forwardRemove = (session: string, id: string) => invoke<void>("forward_remove", { session, id });
+/** `8443:morpheus:443` (local/remote) or `1080` (dynamic), as ssh takes it. */
+export const forwardParse = (kind: ForwardKind, spec: string) => invoke<Forward>("forward_parse", { kind, spec });
+/** Quick-connect `user@host -L … -R … -D …`. */
+export const forwardsParseQuick = (line: string) => invoke<{ target: string; forwards: Forward[] }>("forwards_parse_quick", { line });
+
+/** "dynamic" = the desktop follows the pane, "fit" = scaled to the pane, "fixed" = width×height, scrolls. */
+export type ResizeMode = "dynamic" | "fit" | "fixed";
+/** RDP: a local folder the remote sees as a drive ("<name> on <this computer>"). */
+export interface DriveShare { name: string; path: string; read_only?: boolean }
+export interface DesktopSettings {
+  domain?: string; resize?: ResizeMode; width?: number; height?: number; view_only?: boolean;
+  /** RDP shared folders; a whole list, inherited as one (an empty list = none). */
+  drives?: DriveShare[];
 }
 
 export interface SerialSettings {
@@ -54,7 +102,9 @@ export interface Profile {
   clipboard: { strip_zero_width: boolean; nbsp_to_space: boolean; smart_quotes_to_ascii: boolean; trim_trailing_whitespace: boolean; crlf_to_lf: boolean; [k: string]: unknown };
   commands: { mark_gutter: boolean; tint_failed_commands: boolean; jump_keys: string[]; [k: string]: unknown };
   ssh: { keepalive_seconds: number; [k: string]: unknown };
-  mcp: { enabled: boolean; port: number; default_tier: "read" | "exec-approve" | "trusted" | string; [k: string]: unknown };
+  mcp: { enabled: boolean; port: number; default_tier: "read" | "exec-approve" | "trusted" | string; overlay?: boolean; [k: string]: unknown };
+  agents?: { enabled?: boolean; claude_path?: string; [k: string]: unknown };
+  flags?: { enabled?: boolean; [k: string]: unknown };
   ui: { sidebar_width: number; restore_tabs?: boolean; [k: string]: unknown };
   [k: string]: unknown;
 }
@@ -79,7 +129,7 @@ export async function linkCredential(nodeId: string, credential: string | undefi
 }
 
 // Importers. `path` overrides the source's default location.
-export type ImportKind = "ssh_config" | "putty" | "mobaxterm";
+export type ImportKind = "ssh_config" | "putty" | "mobaxterm" | "rdm";
 export interface ImportReport { added: number; skipped: number; updated: number; warnings: string[] }
 /** What to do with parsed hosts that match an existing node (same name, or same host+user). */
 export type DupPolicy = "skip" | "overwrite" | "copy";
@@ -130,6 +180,8 @@ export interface OpenSsh {
   password?: string; key_path?: string; credential?: string; cols: number; rows: number;
   /** Start this shell instead of the node's remote_shell / the login shell. */
   remote_shell?: string;
+  /** Quick-connect -L/-R/-D forwards, started with the node's auto ones. */
+  forwards?: Forward[];
 }
 /** `session_open_ssh` rejects with this shape; `need_credential` means "ask the user". */
 export interface HostKeyChanged {
@@ -247,6 +299,10 @@ export const onBcState = (cb: (s: BcState) => void) => listen<BcState>("bc:state
 export const bcHello = () => emit("bc:hello", {});
 export const onBcHello = (cb: () => void) => listen("bc:hello", () => cb());
 export const bcInput = (e: BcInput) => emit("bc:input", e);
+/** A tab (in any window) opened or left a full-screen program (alternate screen), for the broadcast warning. */
+export interface BcAlt { tab: string; on: boolean }
+export const bcAlt = (e: BcAlt) => emit("bc:alt", e);
+export const onBcAlt = (cb: (e: BcAlt) => void) => listen<BcAlt>("bc:alt", (e) => cb(e.payload));
 /** This window's broadcast role per session (MCP list_sessions shows it). */
 export const broadcastRoles = (roles: Record<string, "source" | "target">) => invoke<void>("broadcast_roles", { roles });
 export const onBcInput = (cb: (e: BcInput) => void) => listen<BcInput>("bc:input", (e) => cb(e.payload));
@@ -351,13 +407,125 @@ export const mcpConfig = (kind: "http" | "stdio") => invoke<string>("mcp_config"
 export const mcpAnswer = (reqId: string, value: unknown) => invoke<void>("mcp_answer", { reqId, value });
 /** Open an http(s) URL in the default browser (shell plugin, `shell:allow-open`). */
 export const openUrl = (url: string) => invoke<void>("plugin:shell|open", { path: url });
+/** The MCP tier an agent gets on this session. */
+export const mcpSessionTier = (session: string) => invoke<string>("mcp_session_tier", { session });
+/** Live tool-call activity (`mcp:call`), for the per-tab overlay. */
+export const onMcpCall = (cb: (e: McpCallEvent) => void) => listen<McpCallEvent>("mcp:call", (e) => cb(e.payload));
+/** The MCP server started / stopped. */
+export const onMcpRunning = (cb: (e: { running: boolean; port: number | null }) => void) =>
+  listen<{ running: boolean; port: number | null }>("mcp:running", (e) => cb(e.payload));
 export const mcpLog = (lines?: number) => invoke<McpLogLine[]>("mcp_log", { lines });
 export interface McpLogLine { ts: string; tool: string; session: string | null; tier: string; decision: string; ok: boolean; exit_code?: number; duration_ms: number; subject?: string; error?: string }
 /** One session of a multi-session run_command, as its own tier gates it ("approve" = this dialog decides). */
 export interface McpTarget { session: string; title: string | null; host: string | null; tier: string; decision: "approve" | "allow" | "deny" }
-export interface McpApprove { req_id: string; tool: string; session: string; command: string; targets?: McpTarget[] }
+/** `once`: a desktop key combo that always asks; no "always for this session". */
+export interface McpApprove { req_id: string; tool: string; session: string; command: string; targets?: McpTarget[]; once?: boolean }
+/** An agent asks to drive a desktop session; answer with mcpAnswer(req_id, { decision: "10m" | "1h" | "session" | "deny" }). */
+export interface McpDesktopGrant { req_id: string; session: string; title: string | null; host: string | null }
+export const onMcpDesktopGrant = (cb: (p: McpDesktopGrant) => void) => listen<McpDesktopGrant>("mcp:desktop_grant", (e) => cb(e.payload));
+/** An MCP desktop_* call for the tab that owns `session`; answer with mcpAnswer(req_id, { ok, … }). */
+export interface McpDesktopReq {
+  req_id: string; session: string;
+  op: "screenshot" | "info" | "click" | "move" | "scroll" | "type" | "key" | "wait_idle";
+  scale?: number; x?: number; y?: number; dy?: number; button?: "left" | "right" | "middle"; double?: boolean;
+  text?: string; keys?: string[]; timeout_s?: number;
+}
+export const onMcpDesktop = (cb: (p: McpDesktopReq) => void) => listen<McpDesktopReq>("mcp:desktop", (e) => cb(e.payload));
 export interface McpScrollback { req_id: string; session: string; last_n_commands: number | null; last_n_lines: number | null }
 export interface McpOpenEditor { req_id: string; path: string | null; session: string | null; remote_path: string | null; as_root?: boolean }
 export const onMcpApprove = (cb: (p: McpApprove) => void) => listen<McpApprove>("mcp:approve", (e) => cb(e.payload));
 export const onMcpScrollback = (cb: (p: McpScrollback) => void) => listen<McpScrollback>("mcp:scrollback", (e) => cb(e.payload));
 export const onMcpOpenEditor = (cb: (p: McpOpenEditor) => void) => listen<McpOpenEditor>("mcp:open_editor", (e) => cb(e.payload));
+
+// RDP / VNC tabs (Round 4). The desktop client in the tab talks to Charon's local
+// bridge (src-tauri/src/bridge.rs) over the single-use `url`.
+export interface DesktopConnect { id: string; kind: "rdp" | "vnc"; node_id?: string; host?: string; port?: number; user?: string; password?: string }
+export interface DesktopConnected {
+  url: string; host: string; port: number; user: string | null;
+  /** RDP only: the web client does NLA itself. VNC logs in inside the bridge. */
+  password: string | null;
+  settings: DesktopSettings; via: string | null;
+  /** An agent has control of this desktop (MCP grant); expiry null = until revoked. */
+  control: boolean; control_expires_in_ms: number | null;
+  /** RDP: why the shared folders are not shared this time (the desktop connects without them). */
+  drives_error?: string | null;
+}
+/** Rejects with an OpenError ("need_credential" = ask the user). */
+export const desktopConnect = (req: DesktopConnect) => invoke<DesktopConnected>("desktop_connect", { req });
+export interface CertInfo { subject: string; issuer: string; not_before: number | null; not_after: number | null; fingerprint: string; self_signed: boolean }
+/** The server's certificate is new (or `changed` from the one accepted before). */
+export interface CertPrompt { host: string; port: number; cert: CertInfo; changed: string | null }
+export function onDesktopCert(id: string, cb: (p: CertPrompt) => void): Promise<UnlistenFn> {
+  return listen<CertPrompt>(`desktop:cert:${id}`, (e) => cb(e.payload));
+}
+export const desktopCertAnswer = (id: string, accept: boolean) => invoke<void>("desktop_cert_answer", { id, accept });
+export type DesktopEvent = { kind: "connected"; addr: string } | { kind: "closed"; error: string | null } | { kind: "drives"; ok: boolean; message: string };
+export function onDesktopEvent(id: string, cb: (e: DesktopEvent) => void): Promise<UnlistenFn> {
+  return listen<DesktopEvent>(`desktop:event:${id}`, (e) => cb(e.payload));
+}
+/** An agent's control of a desktop session started or ended (`expires_in_ms` null = until revoked / tab closed). */
+export interface DesktopGrant { session: string; granted: boolean; expires_in_ms: number | null }
+export const onDesktopGrant = (cb: (g: DesktopGrant) => void) => listen<DesktopGrant>("desktop:grant", (e) => cb(e.payload));
+export const desktopRevoke = (id: string) => invoke<boolean>("desktop_revoke", { id });
+/** RDP clipboard files: walk the local files/folders a user sends. */
+export const desktopFilesList = (paths: string[]) => invoke<LocalEntry[]>("desktop_files_list", { paths });
+/** One local file's bytes (binary reply). */
+export const desktopFileRead = (path: string) => invoke<ArrayBuffer>("desktop_file_read", { path });
+/** Where a remote file / folder lands under `dir` (checked, numbered if taken, created); the path to write to. */
+export const desktopSaveTarget = (dir: string, rel: string | null, name: string, isDir: boolean) =>
+  invoke<string>("desktop_save_target", { dir, rel, name, isDir });
+/** Write one chunk of a file copied from the remote (binary body). */
+export const desktopFileWrite = (path: string, offset: number, data: Uint8Array) =>
+  invoke<void>("desktop_file_write", data, { headers: { "x-path": b64utf8(path), "x-offset": String(offset) } });
+
+// Claude Code sessions (Round 5, src-tauri/src/agents/). Built from the CLI, the
+// transcripts under ~/.claude/projects and hooks; behind profile `agents.enabled`.
+export type AgentState = "starting" | "running" | "waiting-permission" | "waiting-input" | "idle" | "stopped";
+/** One transcript on disk. */
+export interface AgentSession {
+  id: string; cwd: string | null; title: string | null; first_prompt: string | null; last_prompt: string | null;
+  model: string | null; version: string | null; git_branch: string | null; started: string | null;
+  last_active_ms: number; cost_usd: number | null; entrypoint: string | null; size: number;
+}
+/** A session Charon is running now (headless in an Agent tab, or in a terminal tab). */
+export interface AgentLive {
+  id: string; kind: "headless" | "terminal"; cwd: string; session_id: string | null; state: AgentState;
+  permission_mode: string | null; activity: string | null; started_ms: number;
+}
+export interface AgentsListing { claude: string | null; claude_dir: string | null; host: string; sessions: AgentSession[]; live: AgentLive[] }
+export type PermissionMode = "default" | "acceptEdits" | "plan" | "bypassPermissions" | "dontAsk";
+export interface AgentStartOpts { cwd: string; resume?: string; model?: string; permission_mode?: PermissionMode; allowed_tools?: string[]; prompt?: string }
+export const agentsList = () => invoke<AgentsListing>("agents_list");
+export const agentsVersion = () => invoke<string>("agents_version");
+/** Who headless sessions bill: `claude auth status`, cut down to the source ("Claude subscription (Max)", "API key …1234"). */
+export interface AgentAuth { logged_in: boolean; kind: string; label: string }
+export const agentsAuth = () => invoke<AgentAuth>("agents_auth");
+/** Start or resume a headless run for Agent tab `id`. */
+export const agentStart = (id: string, opts: AgentStartOpts) => invoke<{ id: string; session_id: string | null }>("agent_start", { id, opts });
+export const agentPrompt = (id: string, text: string) => invoke<void>("agent_prompt", { id, text });
+export const agentInterrupt = (id: string) => invoke<void>("agent_interrupt", { id });
+export const agentStop = (id: string) => invoke<void>("agent_stop", { id });
+/** Take back a session allow (its pattern, `Bash(git:*)`). */
+export const agentRevoke = (id: string, pattern: string) => invoke<void>("agent_revoke", { id, pattern });
+/** A session's conversation from byte `offset` of its transcript (whole lines; `more` = call again). */
+export const agentTranscript = (sessionId: string, offset: number) =>
+  invoke<{ records: unknown[]; offset: number; more: boolean }>("agent_transcript", { sessionId, offset });
+/** An interactive session for a terminal tab: the shell to open and the line to type into it. */
+export interface AgentTerminal { agent_id: string; session_id: string; shell: string; command: string }
+export const agentTerminal = (opts: AgentStartOpts) => invoke<AgentTerminal>("agent_terminal", { opts });
+export const agentTerminalClosed = (agentId: string) => invoke<void>("agent_terminal_closed", { agentId });
+/** A headless run's output: `msg` = a stream-json line, `exit` = its output ended, `ended` = the process exited. */
+export type AgentEvent = { kind: "msg"; msg: Record<string, unknown> } | { kind: "text"; text: string } | { kind: "exit" }
+  | { kind: "allows"; allows: string[] }
+  | { kind: "ended"; code: number | null; stderr: string };
+export function onAgentEvent(id: string, cb: (e: AgentEvent) => void): Promise<UnlistenFn> {
+  return listen<AgentEvent>(`agent:event:${id}`, (e) => cb(e.payload));
+}
+export interface AgentStateEvent { id: string; state: AgentState; session_id?: string | null; activity?: string | null }
+export const onAgentState = (cb: (e: AgentStateEvent) => void) => listen<AgentStateEvent>("agent:state", (e) => cb(e.payload));
+/** A headless run asks to use a tool; answer with mcpAnswer(req_id, { decision: "approve" | "session" | "deny" }).
+ *  `offer`: what "Allow … for this session" grants (`Bash(git:*)`); null = not offered, `no_offer` says why. */
+export interface AgentApprove { req_id: string; agent: string; cwd: string | null; tool: string; subject: string; description: string | null;
+  offer?: { label: string; patterns: string[] } | null; no_offer?: string | null }
+export const onAgentApprove = (cb: (p: AgentApprove) => void) => listen<AgentApprove>("agent:approve", (e) => cb(e.payload));
+export const onAgentApproveDone = (cb: (reqId: string) => void) => listen<{ req_id: string }>("agent:approve_done", (e) => cb(e.payload.req_id));

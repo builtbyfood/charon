@@ -4,6 +4,218 @@ All notable changes to Charon are recorded here. Versions follow semver; the
 canonical version lives in `src-tauri/tauri.conf.json` and is propagated to
 `package.json` and `Cargo.toml` by `npm run bump` (`scripts/bump-version.mjs`).
 
+## 0.8.3
+
+### Fixed
+- **Broadcast into vim corrupted files** (tester report: "characters are weird and
+  it auto-inserts weird stuff", intermittent). A target tab that isn't on screen
+  buffered its output unparsed, so the questions vim asks the terminal at start
+  (version, cursor position, colours) went unanswered until the tab was next
+  shown, and vim typed the late answers into the file. Hidden tabs now parse at
+  once when their output asks the terminal something.
+- Broadcast fans out only what xterm marks as the user's input (keys, paste,
+  picker inserts): a whitelist instead of a list of known replies, so anything a
+  terminal answers on its own stays with its own session.
+- **Flag picker ate history navigation**: ↑ recalling `df -h` opened the popup and
+  the next ↑/↓ went to it. The picker now opens only on typed text, never on a
+  line recalled with ↑/↓, Ctrl+P/N or PgUp/PgDn, nor after cursor moves; ↑/↓ only
+  steer a popup the user typed open.
+
+### Added
+- While broadcasting, *vim / full-screen app open in N targets — broadcast input
+  may corrupt it* with **Pause** when a target has the alternate screen open.
+- `flags.enabled` (default on): the flag picker can be switched off from a
+  **flags** chip in the status bar, the right-click menu or Settings → Terminal.
+- **Copy on select** in the right-click menu and Settings → Terminal; on for new
+  profiles (PuTTY / MobaXterm behaviour). Existing profiles keep their setting.
+- CI: six real vims over ptys, 50 fast characters broadcast, `:wq`, the six files
+  must match, 20 runs (`src/lib/bcvim.test.ts`).
+
+## 0.8.2
+
+### Changed
+- **MCP activity bar** replaces the activity overlay (which sat faint behind the
+  Files pane). While an agent's call runs on a tab, a solid violet bar lies
+  across the top of the pane: *⚙ MCP · <client> · <tool> · <what was asked>*,
+  with a spinner and timer, then the result (exit code, ✓/✕) fading over 2 s.
+  Terminal and RDP/VNC tabs alike (run_command, open_forward, desktop_*). The
+  client name comes from its MCP `initialize`. No setting: it is always on (the
+  old *Show activity overlay on tabs* switch is gone).
+- A pulsing violet dot on the tab title while an MCP call is in flight.
+- **mcp N** chip in the status bar: the session's last 20 MCP calls (time, tool,
+  what was asked, tier and decision, duration, outcome).
+
+## 0.8.1
+
+### Added
+- Port forwards log to the console (Ctrl+Shift+I, `[charon] forward:`): the
+  listener binding, each change in connections, and each failed channel, so a
+  forward that doesn't work shows which half broke.
+
+## 0.8.0
+
+### Added
+- **Port forwards on SSH connections** (-L local, -R remote, -D SOCKS5), like
+  PuTTY's and MobaXterm's. Edit a host or folder → *Port forwards*: listen address
+  (127.0.0.1 unless you choose otherwise; 0.0.0.0 warns), port, target, *auto*
+  (start with the session, and again after a reconnect). Folders pass theirs on;
+  a host can switch an inherited one off. Forwards run over the connection, jump
+  hosts included.
+- **⇄ chip** in an SSH tab's status bar: each forward's state, connections and
+  bytes each way, Start / Stop, *Open in browser* for web ports, and one-off
+  (ad-hoc) forwards that are not saved. Errors are named: port in use, refused
+  by the server (`AllowTcpForwarding`), a remote bind narrowed or refused
+  (`GatewayPorts`), a target the server can't reach.
+- **Quick-connect** takes `-L`, `-R` and `-D` after the host
+  (`admin@bastion -L 8443:morpheus:443`).
+- **Import**: `LocalForward` / `RemoteForward` / `DynamicForward` from
+  `~/.ssh/config`, `PortForwardings` from PuTTY.
+- **MCP**: `list_forwards`, `open_forward`, `close_forward`. Gated like
+  `run_command`; a remote forward or a non-loopback bind always asks, even at
+  trusted.
+
+## 0.7.2
+
+### Added
+- **Who pays, in + New.** The *+ New* session form shows what headless sessions
+  bill (*Claude subscription (Max)*, *API key …1234*, a cloud provider, or *not
+  signed in*), read from `claude auth status`. Only the source and a key's last
+  four characters reach the UI.
+
+### Changed
+- *+ New* starts on the cheapest model (`haiku`); clear it for Claude Code's
+  default.
+- TESTING.md §8c and docs/ROUND5.md say what costs money: only headless
+  sessions, billed to the user's own `claude` sign-in; Charon adds nothing.
+
+## 0.7.1
+
+### Changed
+- **Scoped session allows in Agent tabs.** "Allow … for this session" no longer
+  allows a whole tool. For Bash / PowerShell it allows the command's first word
+  (`Bash(git:*)`, named on the button). For Write / Edit / Read it allows the
+  file's folder (`Write(src/**)`). A path outside the project folder always asks.
+  The tab lists the session's allows as chips; click one to revoke it.
+- **Always-ask list.** In a headless session these ask every time, even when an
+  allow covers them: commands on `broadcast.confirm_prefixes`, sudo / doas / su,
+  piping into a shell, `find -exec` / `-delete`, and redirects or `tee` outside the
+  project folder. Allows are never offered for them, or for commands that run
+  other commands (env, xargs, sh, eval, …). Turn this off with profile
+  `agents.always_ask = false`.
+- `broadcast.confirm_prefixes` default adds systemctl disable, kill, and the
+  PowerShell Remove-Item, Stop-Computer, Restart-Computer, Stop-Process,
+  Set-ExecutionPolicy, Invoke-Expression and Format-Volume, so broadcast asks
+  before these too. A profile still holding the old default gets the new one.
+
+## 0.7.0
+
+### Added
+- **Claude Code sessions (Agents).** Settings → Agents turns on an **Agents**
+  sidebar tab listing this computer's Claude Code sessions by project folder,
+  with model, age, cost and a live state badge. From it: *Open in tab* resumes a
+  session in a terminal tab (`claude --resume`), *Resume headless* continues it in
+  an **Agent tab** run by Charon (chat view, prompt box, Interrupt, Stop, Resume),
+  *Watch* follows a session's transcript read-only, and *+ New* starts one with a
+  prompt, model, permission mode and allowed tools, in a terminal or headless.
+- **Permission prompts in Charon.** Every tool use a headless session needs
+  permission for asks in a dialog (Approve / Deny / Allow this tool for this
+  session), and each answer is logged to `mcp.log` (`agent:<Tool>`). Sessions
+  started with *accept edits* or *bypass permissions* get a red bar.
+- **Live badges for terminal sessions.** Sessions Charon starts in a terminal tab
+  report *running*, *waiting for permission*, *waiting for input*, *idle* through
+  Claude Code hooks passed in a per-session settings file (nothing is written into
+  the project); the Agents tab counts the ones waiting for you.
+
+### Fixed
+- TESTING.md §8b had two items numbered 9.
+
+## 0.6.0
+
+### Added
+- **RDP shared folders (drives).** A connection (or a folder of them) can share
+  local folders with the remote desktop, each read-write or read-only; Windows
+  shows them as *<name> on <this PC>*. Off unless folders are set. Charon's bridge
+  serves the drive channel with IronRDP's native backend, which keeps the remote
+  inside each folder.
+- **Copying files to and from RDP desktops** (like mstsc): files copied in the
+  remote Explorer can be saved to a local folder; *Send files…* or dragging files
+  onto the desktop puts them on the remote clipboard to paste there.
+- **Auto-reconnect** for RDP and VNC tabs after an unexpected drop (5 tries,
+  1 s to 15 s apart); *Reconnect* is always in the status bar and in the tab's
+  right-click menu (terminal tabs too).
+
+## 0.5.2
+
+### Added
+- **MCP activity overlay.** Settings → MCP → *Show activity overlay on tabs*: while
+  the MCP server runs, each terminal and RDP/VNC tab shows the tier an agent has
+  there, the calls in flight with a timer ("waiting for you" while an approval
+  dialog is open), and the last results with exit code / outcome and duration.
+  Clicks pass through; the header collapses it; it fades when idle.
+
+## 0.5.1
+
+Fixes from the first MCP desktop-control run on a real RDP host.
+
+### Fixed
+- **Stale RDP pictures in a background window.** WebView2 treated a covered or
+  unfocused Charon window as hidden and throttled its timers, so the RDP client
+  stopped drawing until the next input: screenshots showed an old frame (a button
+  still pressed) and `desktop_wait_idle` reported idle. Every Charon window now
+  starts WebView2 without background throttling or occlusion detection.
+- **`desktop_click`** sends press and release as separate input events 40 ms
+  apart (and 80 ms between the two clicks of a double click), and logs both.
+- **`desktop_info` size** is the size as drawn now; it lagged a dynamic resize,
+  and clicks were clamped to that old size.
+- **MCP errors through `charon --mcp-stdio`:** an HTTP error from the app (a stale
+  token after a restart, a 500) was passed on as a non-JSON line, which clients
+  show as a bare "Tool execution failed". It is now an error with the reason; for
+  tool calls, a tool result marked as an error so the agent sees the text.
+
+### Added
+- `desktop_screenshot`, `desktop_info` and `desktop_wait_idle` report
+  `frame_age_ms` (time since the client last drew), `page_visible` and, for
+  wait_idle, `frames_seen` with a note, so "nothing changed" and "no updates
+  arriving" can be told apart.
+- `desktop_info` reports the session's `tier`, `approval_pending` (a grant dialog
+  is open) and `control_note` (what the next control call will do); control
+  calls echo `control`.
+
+## 0.5.0
+
+Round 4: RDP and VNC in a tab, with MCP desktop control.
+
+### Added
+- **RDP and VNC tabs.** New host types *RDP desktop* and *VNC desktop*. The desktop
+  runs in the tab (IronRDP's web client, noVNC) through a local bridge on
+  127.0.0.1 with single-use routes. RDP: NLA, the remote desktop follows the pane
+  (Display Control) or scales to fit / stays a fixed size, text clipboard both
+  ways, Ctrl+Alt+Del button. VNC: VNC password and VeNCrypt (X.509) logins done
+  by the bridge so the password stays out of the webview, server-side resize where
+  the server supports it, otherwise scaling, view-only.
+- **Certificates on first use.** RDP and VeNCrypt certificates are shown (subject,
+  validity, SHA-256) and remembered in `data/known_certs.json`; a changed one is
+  flagged in red.
+- **Through a jump host.** An RDP/VNC node with a `jump_host` (its own or a
+  folder's) tunnels through the SSH bastion(s), like SSH nodes do.
+- Desktop tabs are first-class tabs: tick them for Split, pop out with ⧉, drag
+  between windows (the tab reconnects there), reopened at start. Broadcast input
+  never reaches them.
+- **MCP desktop tools:** `desktop_screenshot`, `desktop_info`, `desktop_wait_idle`
+  (read tier) and `desktop_click` / `move` / `scroll` / `type` / `key`. Control is
+  granted per session (10 min / 1 hour / this session) at *exec-approve*, on first
+  use at *trusted*, never at *read*; the tab shows a red AGENT CONTROL bar with
+  Revoke. Ctrl+Alt+Del, Win+L, Alt+F4 and power keys ask every time. `mcp.log`
+  gets coordinates and key names, never typed text; screenshots are not saved.
+- **Importers:** MobaXterm RDP and VNC sessions; Remote Desktop Manager `.rdm`
+  exports (RDP, VNC and SSH entries with their folders and RDP domains; passwords
+  are never imported).
+
+### Changed
+- `run_command` on an RDP/VNC session says so and points at the desktop tools.
+- Content Security Policy allows WebAssembly and WebSockets to 127.0.0.1 (the
+  bridge) and nothing else new.
+
 ## 0.4.0
 
 First public release. Security and robustness pass before going public.

@@ -1,12 +1,12 @@
 // Files dragged in from the OS file manager (Tauri onDragDropEvent). One listener
 // per window converts the drop point to CSS pixels, hit-tests it once and hands
 // the paths to the zone under the pointer. Zones are elements marked `data-drop`:
-// "files" (a file pane: upload into its directory) or "editor" (a terminal or the
-// editor tab: open in the editor). The innermost zone wins, so a file pane inside
+// "files" (a file pane: upload into its directory), "editor" (a terminal or the
+// editor tab: open in the editor) or "desktop" (an RDP tab: onto the remote clipboard). The innermost zone wins, so a file pane inside
 // a terminal tab takes its own drops; a drop outside every zone does nothing.
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 
-export type DropZone = "files" | "editor";
+export type DropZone = "files" | "editor" | "desktop";
 export type Platform = "windows" | "macos" | "linux";
 
 export interface DropTarget {

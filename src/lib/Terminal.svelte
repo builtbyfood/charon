@@ -5,6 +5,14 @@
     nodeId?: string; host?: string; user?: string; port?: number;
     /** Local only: elevated shell (Windows sudo inline / sudo -i). */
     admin?: boolean;
+    /** Local only: start in this folder, with this shell. */
+    cwd?: string; shell?: string;
+    /** A line typed once the shell is at its first prompt (a Claude Code session, Round 5). */
+    run?: string;
+    /** The Claude Code terminal session this tab runs (agents/live.rs), told when the tab closes. */
+    agentId?: string;
+    /** SSH: quick-connect -L/-R/-D forwards (restarted with each reconnect, like the node's auto ones). */
+    forwards?: import("./api").Forward[];
   }
   /** A terminal moving to another window: its session (kept open), its screen
    *  serialised at its current size, and the state that is not on screen. */
@@ -50,6 +58,9 @@
   import { findLinks, parseOsc52, type Row } from "./links";
   import FlagPopup from "./FlagPopup.svelte";
   import { helpFetch, onMcpScrollback, mcpAnswer, openUrl, readText, writeText } from "./api";
+  import ForwardsChip from "./ForwardsChip.svelte";
+  import McpBar from "./McpBar.svelte";
+  import McpChip from "./McpChip.svelte";
   import { cmdContext, currentCommand } from "./cmdline";
   import { tldrPage, preloadTldr } from "./tldr";
   import { flagsFromHelp, flagsFromTldr, mergeFlags, matchFlags, runFlagAccept, PickerGate, type Flag } from "./flags";
@@ -59,8 +70,10 @@
   import { gutterRows, type GutterRow } from "./stamps";
   import { clampPane, PANE_DEFAULT, type ColLayout } from "./filecols";
   import { dangerousCommand, fansOut, tailLine, typedLine } from "./broadcast";
+  import { AltScreen, HiddenOutput, asText } from "./termquery";
+  import { userInputTracker, type UserInputTracker } from "./xtermorigin";
 
-  let { open, adopt, color, font, prefs, active = true, os, osUser, onfontsize, ontimestamps, onclosed, onabort, oncwd, onopenfile, onfiles, onfileslayout, oncommand, broadcast = null, onfan, onsession }: {
+  let { open, adopt, color, font, prefs, active = true, os, osUser, onfontsize, ontimestamps, onclosed, onabort, oncwd, onopenfile, onfiles, onfileslayout, oncommand, broadcast = null, onfan, onsession, onalt, onpref }: {
     open: OpenTarget;
     /** Arrived from another window: restore this instead of connecting. */
     adopt?: TabSnapshot;
@@ -81,6 +94,8 @@
     onfontsize: (size: number) => void;
     /** The timestamps switch was flipped; the owner persists it (all tabs follow prefs). */
     ontimestamps?: (on: boolean) => void;
+    /** A switch flipped here (right-click menu / status bar); the owner persists it, all tabs follow prefs. */
+    onpref?: (key: "copyOnSelect" | "flagPicker", on: boolean) => void;
     onclosed: (reason: string) => void;
     /** The user rejected the host key: nothing to show, close the tab. */
     onabort: () => void;
@@ -102,6 +117,8 @@
     onfan?: (e: { kind: "data"; data: string } | { kind: "paste"; text: string } | { kind: "sudo" }) => void;
     /** The tab's session id changed (connected, reconnected, closed): for the owner's per-session bookkeeping. */
     onsession?: (id: string | null) => void;
+    /** A full-screen program (alternate screen: vim, nano, less, htop) opened or closed here, shown or not. */
+    onalt?: (on: boolean) => void;
   } = $props();
 
   let el: HTMLDivElement;
@@ -306,6 +323,13 @@
   // Last output line while hidden (not parsed): lets a hidden target tell whether
   // it is sitting at a sudo prompt when the source's sudo button is pressed.
   let hiddenTail = "";
+  // Hidden tabs buffer output, except output asking the terminal something (termquery.ts).
+  const hiddenOut = new HiddenOutput();
+  const altScreen = new AltScreen();
+  // Which onData is the user's (xtermorigin.ts); null = xterm without the hook.
+  let origin: UserInputTracker | null = null;
+  // The session ended: whatever full-screen program it ran is gone with it.
+  $effect(() => { if (status === "closed") untrack(() => { if (altScreen.on) { altScreen.reset(); onalt?.(false); } }); });
   const fanSource = $derived(broadcast?.role === "source");
   function fanData(d: string) { if (fanSource) onfan?.({ kind: "data", data: d }); }
 
@@ -454,6 +478,8 @@
       }
       // Flag picker: steer the popup. Space/Tab/Esc (and any non-matching char)
       // close it and pass through untouched — Tab must reach remote completion.
+      // Up/Down steer it only if the user typed what opened it; else the shell's history gets them.
+      if (flagPopup && !e.ctrlKey && !e.altKey && !pickerGate.typed() && (e.code === "ArrowUp" || e.code === "ArrowDown")) closeFlagPicker();
       if (flagPopup && !e.ctrlKey && !e.altKey) {
         if (e.code === "ArrowDown") { flagSel = Math.min(flagList.length - 1, flagSel + 1); return handled(); }
         if (e.code === "ArrowUp") { flagSel = Math.max(0, flagSel - 1); return handled(); }
@@ -505,11 +531,14 @@
       }
     }, { capture: true });
 
+    origin = userInputTracker(term);
+    if (!origin) console.warn("[charon] broadcast: xterm has no onUserInput; replies are filtered by shape only");
     term.onData((d) => {
+      const user = origin?.take();
       pickerGate.input(d);
       if (sessionId) sessionWrite(sessionId, d);
-      if (fansOut(d, false)) { noteEnter(d); typedBuf = typedLine(typedBuf, d); }
-      if (fanSource && fansOut(d, pasting)) fanData(d);
+      if (fansOut(d, false, user)) { noteEnter(d); typedBuf = typedLine(typedBuf, d); }
+      if (fanSource && fansOut(d, pasting, user)) fanData(d);
     });
     term.onResize(({ cols, rows }) => {
       if (!sessionId) return; // still connecting: `connect` sends it once the session is up
@@ -591,7 +620,7 @@
 
   /** Connect using the node's vault credential (or `pw` typed inline). */
   /** Re-open the session reusing the same node/host and credentials. */
-  async function reconnect() {
+  export async function reconnect() {
     if (sessionId) sessionClose(sessionId);
     sessionId = null;
     error = ""; reason = ""; cwd = undefined;
@@ -617,12 +646,13 @@
     const sent = { cols: term.cols, rows: term.rows };
     try {
       const info = open.kind === "local"
-        ? await openLocal({ id, node_id: open.nodeId, admin: open.admin, cols: term.cols, rows: term.rows })
+        ? await openLocal({ id, node_id: open.nodeId, admin: open.admin, cwd: open.cwd, shell: open.shell, cols: term.cols, rows: term.rows })
         : open.kind === "serial"
         ? await openSerial({ id, node_id: open.nodeId, cols: term.cols, rows: term.rows })
         : await openSsh({
             id, node_id: open.nodeId, host: open.host, user: loginAs ?? open.user, port: open.port,
             password: pw, cols: term.cols, rows: term.rows, remote_shell: shellOverride,
+            forwards: open.forwards,
           });
       sessionId = info.id;
       remoteSize = sent; resizedAt = Date.now();
@@ -637,6 +667,7 @@
       if (info.shell_integration) injectDeadline = Date.now() + 8000;
       else { reason = "off in settings"; console.info("[charon] 133: detected=none injected=false reason=disabled by node/folder setting"); }
       await listenSession(info.id);
+      if (open.run && !ranOnce) typeRun(info.id, open.run);
       term.focus();
       if (pw && saveAs.trim()) await saveTypedPassword(pw, saveAs.trim(), loginAs);
       password = "";
@@ -744,6 +775,7 @@ ${HIDE_CURSOR}`); onclosed(r); }, data: (raw, m) => {
   // Follow Settings → Appearance → Theme live.
   const unwatchTheme = watchTheme((t) => { if (term) term.options.theme = termTheme(t, color); });
   onDestroy(() => {
+    if (altScreen.on) onalt?.(false);
     unwatchTheme();
     clearTimeout(injectTimer);
     clearInterval(swallowTimer);
@@ -767,8 +799,9 @@ ${HIDE_CURSOR}`); onclosed(r); }, data: (raw, m) => {
 
   // ---- flag picker (P5)
   function closeFlagPicker() { flagPopup = null; flagList = []; flagSel = 0; }
+  function toggleFlagPicker() { closeFlagPicker(); onpref?.("flagPicker", !prefs.flagPicker); term?.focus(); }
   function evalFlagPicker() {
-    if (!osc133 || !sessionId || !active) { closeFlagPicker(); return; }
+    if (!prefs.flagPicker || !osc133 || !sessionId || !active) { closeFlagPicker(); return; }
     const blocked = pickerGate.blocked();
     if (blocked) {
       if (pickerGate.shouldLog()) console.info(`[charon] flags: suppressed reason=${blocked}`);
@@ -878,11 +911,15 @@ ${HIDE_CURSOR}`); onclosed(r); }, data: (raw, m) => {
   }
   /** Session output that made it past the swallower: to the screen, or held while the tab is hidden. */
   function show(id: string, b: Uint8Array, m?: { seq: number; t: number }) {
+    const text = asText(b);
+    if (altScreen.feed(text)) onalt?.(altScreen.on);
     // Hidden tab: don't run the parser/renderer; buffer and flush on activation.
+    // Unless the program asks the terminal something (vim starting): then parse
+    // what's buffered and this now, so the answer isn't typed into it later.
     if (!active) {
-      bufferHidden(b);
       if (broadcast) hiddenTail = tailLine(hiddenTail, new TextDecoder().decode(b));
-      return;
+      if (hiddenOut.decide(text) === "buffer") { bufferHidden(b); return; }
+      flushHidden();
     }
     // Leaving the alternate screen (vim, htop) can leave a stale cursor cell in
     // the WebGL atlas; redraw everything once the bytes are processed.
@@ -898,6 +935,23 @@ ${HIDE_CURSOR}`); onclosed(r); }, data: (raw, m) => {
     // An injected/hidden command just stopped being swallowed: release queued pastes.
     if (pendingPaste.length && !swallower.swallowing) flushPendingPaste();
     if (integrationEnabled) scheduleQuietCheck(id);
+  }
+  /** `open.run`: typed once, after the shell-integration hook (if any) is in and
+   *  the shell is back at its prompt, so the two never interleave (15 s at most). */
+  let ranOnce = false;
+  function typeRun(id: string, line: string) {
+    ranOnce = true;
+    const t0 = Date.now();
+    const iv = setInterval(() => {
+      if (sessionId !== id || status !== "up") { clearInterval(iv); return; }
+      const ready = injectDone && !injectPending && !swallower.swallowing && (!osc133 || shellIdle());
+      if (!ready && Date.now() - t0 < 15000) return;
+      clearInterval(iv);
+      // What runs now draws its own screen: never re-inject the hook into it.
+      reinjects = MAX_REINJECTS;
+      console.info(`[charon] typed the tab's start line (${line.length} chars) ready=${ready}`);
+      sessionWrite(id, line + "\r");
+    }, 200);
   }
   function inject(id: string, detected: Shell) {
     shell = detected;
@@ -1147,6 +1201,8 @@ ${HIDE_CURSOR}`); onclosed(r); }, data: (raw, m) => {
       { label: "Find…  Ctrl+Shift+F", action: openSearch },
       { label: `${filesOpen ? "Hide" : "Show"} files  Ctrl+Shift+E`, action: toggleFiles, disabled: !hasFiles },
       { label: `Timestamps: ${prefs.timestamps ? "on → turn off" : "off → turn on"}`, action: toggleTimestamps },
+      { label: `Copy on select: ${prefs.copyOnSelect ? "on → turn off" : "off → turn on"}`, action: () => onpref?.("copyOnSelect", !prefs.copyOnSelect) },
+      { label: `Flag picker: ${prefs.flagPicker ? "on → turn off" : "off → turn on"}`, action: toggleFlagPicker },
     ];
   }
 
@@ -1476,6 +1532,7 @@ ${HIDE_CURSOR}`); onclosed(r); }, data: (raw, m) => {
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div class="wrap" class:bc-source={broadcast?.role === "source"} class:bc-target={broadcast?.role === "target"} style:--session-color={color ?? "var(--accent)"}>
+  <McpBar session={sessionId} />
   <div class="split" bind:clientWidth={splitW}>
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div class="termbox" oncontextmenu={onContextMenu}>
@@ -1614,6 +1671,14 @@ ${HIDE_CURSOR}`); onclosed(r); }, data: (raw, m) => {
     {/if}
     <button type="button" class="chip stamps-btn" class:on={prefs.timestamps} onclick={toggleTimestamps}
       title="Show when each line was printed (all tabs; remembered)">time {prefs.timestamps ? "on" : "off"}</button>
+    {#if osc133}
+      <button type="button" class="chip flags-btn" class:on={prefs.flagPicker} onclick={toggleFlagPicker}
+        title="Flag picker: a list of a command's options while you type `cmd -` (all tabs; remembered)">flags {prefs.flagPicker ? "on" : "off"}</button>
+    {/if}
+    {#if open.kind === "ssh" && sessionId && status === "up"}
+      {#key sessionId}<ForwardsChip session={sessionId} />{/key}
+    {/if}
+    <McpChip session={sessionId} />
     {#if hasFiles && status === "up"}
       <button type="button" class="chip files-btn" class:on={filesOpen} onclick={toggleFiles} title="File pane (Ctrl+Shift+E)">files</button>
     {/if}

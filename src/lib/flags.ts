@@ -168,13 +168,16 @@ function dedupe(flags: Flag[]): Flag[] {
 }
 
 /** Decides whether the flag picker may evaluate. It only ever reacts to typed
- *  keystrokes: a paste suppresses it from the moment it begins until the next
- *  133;B prompt after the send, and any input that wasn't a single keypress
- *  (a paste, an IME burst) keeps it closed until the user types again. */
+ *  text: a paste suppresses it from the moment it begins until the next 133;B
+ *  prompt after the send; input that wasn't a single keypress (a paste, an IME
+ *  burst) keeps it closed until the user types again; and so does history recall
+ *  (Up/Down, Ctrl+P/N, PgUp/PgDn) and cursor movement: the shell's redraw of a
+ *  recalled `df -h` is not the user typing `-h`, and the next Up must reach the
+ *  shell's history, not a popup. Typing = a printable character or Backspace. */
 export class PickerGate {
   private suppressed = false;
   private sending = false;
-  private last: "key" | "paste" | "bulk" = "key";   // kind of the last input event
+  private last: "key" | "paste" | "bulk" | "history" | "nav" = "key";   // kind of the last input event
   private logged = false;          // one log line per suppression
 
   /** A paste is starting (before the guard bar / queue / send). */
@@ -191,17 +194,34 @@ export class PickerGate {
   /** Every xterm onData. Outside a paste send, classify it as keypress or bulk. */
   input(d: string): void {
     if (this.sending) return;
-    this.last = isSingleKeypress(d) ? "key" : "bulk";
-    if (this.last === "key") this.logged = false;
+    const prev = this.last;
+    this.last = !isSingleKeypress(d) ? "bulk" : isHistoryKey(d) ? "history" : isTypingKey(d) ? "key" : "nav";
+    if (this.last !== prev) this.logged = false;
   }
   /** null → may evaluate; otherwise the reason it may not. */
-  blocked(): "paste" | "bulk" | null {
+  blocked(): "paste" | "bulk" | "history" | "nav" | null {
     if (this.suppressed || this.last === "paste") return "paste";
-    if (this.last === "bulk") return "bulk";
+    if (this.last !== "key") return this.last;
     return null;
   }
+  /** The last input was the user typing (so an open popup may take Up/Down). */
+  typed(): boolean { return !this.suppressed && this.last === "key"; }
   /** True the first time a given suppression is hit (so the log isn't per-cursor-move). */
-  shouldLog(): boolean { if (this.logged) return false; this.logged = true; return true; }
+  shouldLog(): boolean {
+    // Enter, arrows along the line, Ctrl keys: too ordinary to log.
+    if (this.logged || (!this.suppressed && this.last === "nav")) return false;
+    this.logged = true;
+    return true;
+  }
+}
+
+/** Keys that recall shell history: Up/Down (normal and application cursor mode), Ctrl+P/N, PgUp/PgDn. */
+export function isHistoryKey(d: string): boolean {
+  return /^(\x1b\[[AB]|\x1bO[AB]|\x1b\[[56]~|\x10|\x0e)$/.test(d);
+}
+/** Keys that type into the line: a printable character, or Backspace. */
+export function isTypingKey(d: string): boolean {
+  return d === "\x7f" || d === "\b" || ([...d].length === 1 && d >= " ");
 }
 
 /** One key's worth of terminal input: a single character (incl. a surrogate
