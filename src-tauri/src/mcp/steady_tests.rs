@@ -271,11 +271,7 @@ fn a_token_is_saved_only_in_a_file_of_the_users_alone() {
     let private = || {
         #[cfg(windows)]
         {
-            let out = std::process::Command::new("icacls")
-                .arg(&file)
-                .output()
-                .unwrap();
-            !String::from_utf8_lossy(&out.stdout).contains("(I)")
+            super::acl::tests::is_private(&file)
         }
         #[cfg(unix)]
         {
@@ -287,6 +283,14 @@ fn a_token_is_saved_only_in_a_file_of_the_users_alone() {
     let text = std::fs::read(&file).unwrap();
     std::fs::remove_file(&file).unwrap();
     std::fs::write(&file, &text).unwrap();
+    // Said here, not left to what the temp folder passes on.
+    #[cfg(windows)]
+    super::acl::tests::open_to_everyone(&file);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
     assert!(!private());
     assert_eq!(token_at_start(dir.path(), false, write_private).0, t);
     assert!(private());

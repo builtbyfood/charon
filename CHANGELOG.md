@@ -27,6 +27,9 @@ canonical version lives in `src-tauri/tauri.conf.json` and is propagated to
 ### Fixed
 - The editor showed fields that the type doesn't use (*Shell* for RDP, *Host* for serial).
 - The editor asked for the list of serial ports without a pause on a computer that has none.
+- Windows: the files that hold the MCP token and an agent session's token are now readable by
+  you alone wherever the data folder is. Permissions for others set on the file itself, not by
+  its folder, used to stay.
 
 ## 0.11.3
 

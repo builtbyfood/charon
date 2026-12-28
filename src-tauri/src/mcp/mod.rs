@@ -10,6 +10,8 @@
 //! run_command / sftp_put pop an in-app approval; `trusted` = no prompt. Every
 //! call is appended to `data/mcp.log`.
 
+#[cfg(windows)]
+mod acl;
 pub mod claims;
 pub mod claimtools;
 pub mod desktop;
@@ -603,7 +605,7 @@ pub async fn stop(state: &AppState) {
 
 /// Write `bytes` to a file only the current user can read, restricting it before
 /// anything is written: mode 0600 on Unix (also on a file left from an earlier
-/// run); on Windows the inherited ACL is replaced by one granting the user alone
+/// run); on Windows the access list is replaced by one entry, for the user
 /// (a portable data dir beside the exe may be readable by others).
 pub(crate) fn write_private(path: &std::path::Path, bytes: &[u8]) -> anyhow::Result<()> {
     use std::io::Write;
@@ -626,35 +628,13 @@ pub(crate) fn write_private(path: &std::path::Path, bytes: &[u8]) -> anyhow::Res
             .write(true)
             .truncate(true)
             .open(path)?;
-        restrict_acl(path)?;
+        acl::only_me(path)?;
         std::fs::OpenOptions::new()
             .write(true)
             .truncate(true)
             .open(path)?
             .write_all(bytes)?;
     }
-    Ok(())
-}
-
-/// Windows: drop inherited ACEs and grant only the current user full control.
-#[cfg(windows)]
-fn restrict_acl(path: &std::path::Path) -> anyhow::Result<()> {
-    use std::os::windows::process::CommandExt;
-    let user = match (std::env::var("USERDOMAIN"), std::env::var("USERNAME")) {
-        (Ok(d), Ok(u)) if !d.is_empty() => format!(r"{d}\{u}"),
-        (_, Ok(u)) => u,
-        _ => anyhow::bail!("no USERNAME to grant"),
-    };
-    let out = std::process::Command::new("icacls")
-        .arg(path)
-        .args(["/inheritance:r", "/grant:r", &format!("{user}:F")])
-        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-        .output()?;
-    anyhow::ensure!(
-        out.status.success(),
-        "icacls failed: {}",
-        String::from_utf8_lossy(&out.stderr).trim()
-    );
     Ok(())
 }
 
@@ -753,18 +733,7 @@ mod tests {
             );
         }
         #[cfg(windows)]
-        {
-            let out = std::process::Command::new("icacls")
-                .arg(&p)
-                .output()
-                .unwrap();
-            let acl = String::from_utf8_lossy(&out.stdout).to_string();
-            assert!(!acl.contains("(I)"), "no inherited entries: {acl}");
-            assert!(
-                !acl.contains("Everyone") && !acl.contains(r"BUILTIN\Users"),
-                "{acl}"
-            );
-        }
+        assert!(acl::tests::is_private(&p));
     }
 
     #[test]
