@@ -21,6 +21,6 @@ test("countdown text", () => {
 
 test("a refused login asks once and never retries by itself; other refusals stop", () => {
   for (const k of ["need_credential", "wrong_password"]) assert.equal(refusalKind(k), "ask");
-  for (const k of ["no_licence", "no_privilege", "console_disabled", "too_many_sessions", "in_use"]) assert.equal(refusalKind(k), "stop");
+  for (const k of ["no_licence", "no_privilege", "console_disabled", "too_many_sessions", "in_use", "session_ended", "ended_unclear"]) assert.equal(refusalKind(k), "stop");
   assert.equal(refusalKind("error"), "other");
 });

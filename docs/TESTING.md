@@ -556,6 +556,18 @@ Set the connection's MCP tier to *exec-approve* and close its tab.
 - The status bar names the generation and firmware, there is no *View only*, and typing works
   as before. *Connection list*: every step *ok*, the sign-out still open.
 
+**An open console after 30 minutes (0.11.5)**
+
+- Open a console, note the time, and leave the tab alone for 35 minutes or more, best with
+  another tab in front. Then look: the picture is there, it changes, and a key arrives. The
+  Connection list has no *console connection ended*. Longer is better: an hour, three consoles.
+- Disconnect: the session is gone from Information → Session List.
+- End Charon's session from the iLO's own page (Session List → Disconnect session) with the
+  console open. The tab says *The iLO ended Charon's sign-in, so the console closed.* and has
+  **Reconnect**, which signs in once.
+- Let the PC sleep for more than 30 minutes with a console open. After waking, the tab either
+  goes on or says the same.
+
 **First visit to an iLO 7 (0.11.1)**
 
 Before: choose a server where a stray key does no harm (nothing in production, no installer

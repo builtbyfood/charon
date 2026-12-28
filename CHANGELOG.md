@@ -4,7 +4,26 @@ All notable changes to Charon are recorded here. Versions follow semver; the
 canonical version lives in `src-tauri/tauri.conf.json` and is propagated to
 `package.json` and `Cargo.toml` by `npm run bump` (`scripts/bump-version.mjs`).
 
+## 0.11.5
+
+### Fixed
+- **iLO consoles closed after about 30 minutes** in 0.11.4 and earlier. An iLO ends a sign-in
+  that nobody uses, usually after 30 minutes. An open picture doesn't count as use, and Charon
+  let its sign-in go idle. Now, while a console is open, Charon reads its own session on the
+  iLO every 4 minutes: also in a hidden tab, view-only, through a jump host, and right after
+  the computer wakes up. It stops with Disconnect, closing the tab and quitting. A read that
+  fails never closes a working picture.
+- **The message then blamed the account** for a missing Remote Console privilege, which was
+  wrong. Charon now asks the iLO before it says why a console closed: the sign-in ended, the
+  privilege really is missing, or it can't tell. **Reconnect** signs in again, once; Charon
+  doesn't do that by itself. Agents get the state *disconnected* with the same reasons.
+
+Tested on simulated iLOs over many hours of simulated time, not yet for that long on a real
+one.
+
 ## 0.11.4
+
+Not released as a download. All of this is in 0.11.5.
 
 ### Added
 - **Change the type of a saved connection.** *Edit* has the *Type* list that a new connection

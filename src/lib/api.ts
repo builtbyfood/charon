@@ -206,7 +206,7 @@ export interface OpenError {
   kind: "need_credential" | "hostkey_changed" | "type_changed" | "error" | RefusalCode;
   message: string; hostkey?: HostKeyChanged; user?: string;
 }
-export type RefusalCode = "wrong_password" | "no_licence" | "no_privilege" | "console_disabled" | "in_use" | "too_many_sessions" | "page_failed" | "other_format";
+export type RefusalCode = "wrong_password" | "no_licence" | "no_privilege" | "console_disabled" | "in_use" | "too_many_sessions" | "page_failed" | "other_format" | "session_ended" | "ended_unclear";
 export const hostkeyForget = (host: string, port: number) => invoke<number>("hostkey_forget", { host, port });
 /** The OpenSSH command that removes a host from ~/.ssh/known_hosts. */
 export const sshKeygenRemove = (host: string, port: number) =>

@@ -233,6 +233,12 @@ fn reason(state: State, code: Option<&str>) -> Option<&'static str> {
         (State::Closed, Some("no_privilege")) => {
             Some("this iLO account does not have the Remote Console privilege")
         }
+        (State::Closed, Some("session_ended")) => {
+            Some("the iLO ended Charon's sign-in, so the console closed")
+        }
+        (State::Closed, Some("ended_unclear")) => Some(
+            "the iLO closed the console: Charon's sign-in ended, or the account does not have the Remote Console privilege",
+        ),
         (State::Closed, Some("console_disabled")) => {
             Some("the remote console is turned off in this iLO's settings")
         }

@@ -9,6 +9,7 @@
     writeText, type McpPaneReq,
   } from "./api";
   import { addLine, clock, keysText, logText, noteText, type LogLine } from "./consolelog";
+  import { refusalKind } from "./autoreconnect";
   import { missing, modelText, putStep, stepLines, stepsText, whyText, type Model, type StepEvent, type Steps } from "./consolesteps";
   import SendText from "./SendText.svelte";
   import { Asks, fromPage, pageIdle, pageShot, pageState, type PageState } from "./consolemsg";
@@ -185,7 +186,10 @@
           say(`console connection ended: ${why}`);
           unload(why);
           link.code = code;
-          if (code && code !== "error") link.showClosed(why); else link.lost(why, link.status === "up");
+          // For a reason that trying again doesn't change: Reconnect signs in anew, once. The
+          // sign-in that is left, if any, is of no more use.
+          if (refusalKind(code ?? "error") === "stop") { link.showClosed(why); signOut(); }
+          else link.lost(why, link.status === "up");
           break;
         }
       }

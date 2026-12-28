@@ -229,6 +229,8 @@ reaches one server only, through the same `Dial` and `CertCheck` as RDP and VNC.
   `web/hid.rs` (characters to USB keys).
 - **Vendor**: everything HPE is in `web/ilo.rs` behind the `Vendor` trait.
 
+- **Staying signed in**: `web/keep.rs` reads the session every 4 minutes while the console is
+  open, and asks for it before the tab is told why a console ended.
 - **Which iLO, and how far it got**: `web/steps.rs` (codes) and `consolesteps.ts` (words, the
   list in the tab). An iLO that isn't a 5 or 6 is view-only in the proxy until the user
   allows typing (`Console::allow_input`, `desktop_allow_typing`; no MCP tool leads there).

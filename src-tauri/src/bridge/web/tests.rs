@@ -13,6 +13,10 @@ const PARENT: &str = "http://tauri.localhost";
 const PAGE: &str =
     "<!DOCTYPE html>\n<html><HEAD lang=\"en\">\n<script src=js/app.js></script></HEAD><body></body></html>";
 
+/// The notice for a missing privilege, and for a sign-in that ended: command 11, no
+/// data, sequence 0, flags 2.
+const UNAUTHORIZED: [u8; 12] = [11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0];
+
 /// (method, path, headers, body)
 type Asked = (String, String, HashMap<String, String>, Vec<u8>);
 
@@ -27,6 +31,21 @@ struct Seen {
     /// First message of each socket, then what followed.
     hellos: Vec<Vec<u8>>,
     messages: Vec<Vec<u8>>,
+    /// The sign-in was last used then; a socket is no use (`Behaviour::limit`).
+    used: Option<Instant>,
+    /// What a read of the session gets now, whatever the truth; 0 = no answer at all.
+    session_says: Option<u16>,
+    /// The privilege was taken away meanwhile.
+    privilege_lost: bool,
+    /// Goes up when the iLO ends the consoles, with the notice.
+    end: usize,
+}
+
+impl Seen {
+    fn reads(&self) -> usize {
+        let read = |r: &&Asked| r.0 == "GET" && r.1 == SESSION;
+        self.requests.iter().filter(read).count()
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -52,6 +71,15 @@ struct Behaviour {
     no_socket: u16,
     /// Its first answer is only so long.
     short: usize,
+    /// A sign-in that is not used for so many minutes ends, and its consoles too; 0 = never.
+    limit: u64,
+}
+
+impl Behaviour {
+    fn over(&self, s: &Seen) -> bool {
+        let used = s.used.filter(|_| self.limit != 0);
+        used.is_some_and(|u| u.elapsed() >= Duration::from_secs(self.limit * 60))
+    }
 }
 
 struct FakeIlo {
@@ -81,22 +109,27 @@ async fn fake_ilo(b: Behaviour) -> FakeIlo {
     tokio::spawn(async move {
         while let Ok((sock, _)) = l.accept().await {
             let (tls, s) = (tls.clone(), s.clone());
-            tokio::spawn(async move {
-                let Ok(io) = tls.accept(sock).await else {
-                    return;
-                };
-                let service = hyper::service::service_fn(move |req| {
-                    let s = s.clone();
-                    async move { Ok::<_, Infallible>(ilo_reply(req, s, b).await) }
-                });
-                let _ = hyper::server::conn::http1::Builder::new()
-                    .serve_connection(TokioIo::new(io), service)
-                    .with_upgrades()
-                    .await;
-            });
+            tokio::spawn(serve(sock, tls, s, b));
         }
     });
     FakeIlo { port, seen }
+}
+
+async fn serve<S>(sock: S, tls: tokio_rustls::TlsAcceptor, s: Arc<Mutex<Seen>>, b: Behaviour)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let Ok(io) = tls.accept(sock).await else {
+        return;
+    };
+    let service = hyper::service::service_fn(move |req| {
+        let s = s.clone();
+        async move { Ok::<_, Infallible>(ilo_reply(req, s, b).await) }
+    });
+    let _ = hyper::server::conn::http1::Builder::new()
+        .serve_connection(TokioIo::new(io), service)
+        .with_upgrades()
+        .await;
 }
 
 async fn ilo_reply(mut req: Request<Incoming>, seen: Arc<Mutex<Seen>>, b: Behaviour) -> Reply {
@@ -122,9 +155,34 @@ async fn ilo_reply(mut req: Request<Incoming>, seen: Arc<Mutex<Seen>>, b: Behavi
             let io = TokioIo::new(on.await.unwrap());
             let mut ws = WebSocketStream::from_raw_socket(io, Role::Server, None).await;
             let mut first = true;
-            while let Some(Ok(m)) = ws.next().await {
+            let mut channel = 0;
+            let ends = seen.lock().unwrap().end;
+            let over = async {
+                loop {
+                    {
+                        let s = seen.lock().unwrap();
+                        if s.end != ends || b.over(&s) {
+                            return;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            };
+            tokio::pin!(over);
+            loop {
+                let m = tokio::select! {
+                    m = ws.next() => m,
+                    _ = &mut over => {
+                        if channel == 1 {
+                            let _ = ws.send(Message::binary(UNAUTHORIZED.to_vec())).await;
+                        }
+                        break;
+                    }
+                };
+                let Some(Ok(m)) = m else { break };
                 let Message::Binary(m) = m else { continue };
                 if std::mem::take(&mut first) {
+                    channel = m[17];
                     let status = if m[17] == 0 && m[16] == 0 { b.hello } else { 0 };
                     seen.lock().unwrap().hellos.push(m.to_vec());
                     let mut hello = vec![0u8; 24];
@@ -153,10 +211,18 @@ async fn ilo_reply(mut req: Request<Incoming>, seen: Arc<Mutex<Seen>>, b: Behavi
         return r;
     }
     let body = req.into_body().collect().await.unwrap().to_bytes().to_vec();
-    let token_ok = headers.get("x-auth-token").map(String::as_str) == Some(REAL_KEY);
+    let mut token_ok = headers.get("x-auth-token").map(String::as_str) == Some(REAL_KEY);
+    let says = {
+        let mut s = seen.lock().unwrap();
+        s.requests
+            .push((method.clone(), path.clone(), headers.clone(), body.clone()));
+        s.session_says
+            .filter(|_| method == "GET" && path == SESSION)
+    };
+    if says == Some(0) {
+        std::future::pending::<()>().await;
+    }
     let mut s = seen.lock().unwrap();
-    s.requests
-        .push((method.clone(), path.clone(), headers.clone(), body.clone()));
     let reply = |status: u16, ty: &str, body: Vec<u8>| {
         let mut r = Response::new(Full::new(Bytes::from(body)));
         *r.status_mut() = StatusCode::from_u16(status).unwrap();
@@ -186,7 +252,16 @@ async fn ilo_reply(mut req: Request<Incoming>, seen: Arc<Mutex<Seen>>, b: Behavi
             serde_json::json!({"error": {"@Message.ExtendedInfo": [{ "MessageId": id }]}}),
         )
     };
+    let over = b.over(&s);
+    if token_ok && !over {
+        s.used = Some(Instant::now());
+    }
+    token_ok &= !over;
+    if let Some(n) = says {
+        return json(n, serde_json::json!({}));
+    }
     match (method.as_str(), path.as_str()) {
+        ("GET" | "DELETE", SESSION) if over => refusal(401, "Base.1.4.NoValidSession"),
         ("GET", "/redfish/v1/") if b.start != 0 => json(b.start, serde_json::json!({})),
         ("GET", "/redfish/v1/") => {
             let kind = if b.kind.is_empty() { "iLO 5" } else { b.kind };
@@ -206,6 +281,7 @@ async fn ilo_reply(mut req: Request<Incoming>, seen: Arc<Mutex<Seen>>, b: Behavi
                 return refusal(400, "Base.1.4.SessionLimitExceeded");
             }
             s.logins += 1;
+            s.used = Some(Instant::now());
             let mut r = json(201, serde_json::json!({}));
             r.headers_mut().insert(
                 "location",
@@ -215,7 +291,7 @@ async fn ilo_reply(mut req: Request<Incoming>, seen: Arc<Mutex<Seen>>, b: Behavi
         }
         ("GET", SESSION) if token_ok => json(
             200,
-            serde_json::json!({"Oem": {"Hpe": {"Privileges": {"RemoteConsolePriv": !b.no_privilege}}}}),
+            serde_json::json!({"Oem": {"Hpe": {"Privileges": {"RemoteConsolePriv": !(b.no_privilege || s.privilege_lost)}}}}),
         ),
         ("DELETE", SESSION) if token_ok => {
             s.logouts += 1;
@@ -683,19 +759,17 @@ async fn sockets_get_the_real_key_and_injected_messages_arrive_whole_and_in_orde
     assert_eq!(f.seen.lock().unwrap().logouts, 1);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn disconnect_lets_go_of_the_keys_stops_typing_and_then_logs_out() {
     for keys in [STEADY, PLAIN] {
-        let f = fake_ilo(Behaviour::default()).await;
-        let (c, _) = opened(&f).await;
+        // On the simulated clock: a slow machine can't change the order.
+        let mut t = tab(HALF_HOUR, true).await;
+        let (c, seen) = (t.c.clone(), t.far.seen.clone());
         c.set_keys(keys).await;
-        let mut ws = console_socket(&c).await;
-        until("connected", || c.connected()).await;
         // Shift is down, and a long text is being typed.
-        ws.send(Message::binary(Ilo.key_message([2, 0, 0, 0, 0, 0, 0, 0])))
-            .await
-            .unwrap();
-        until("shift", || f.seen.lock().unwrap().messages.len() >= 2).await;
+        let shift = Ilo.key_message([2, 0, 0, 0, 0, 0, 0, 0]);
+        t.page[0].send(Message::binary(shift)).await.unwrap();
+        until("shift", || seen.lock().unwrap().messages.len() >= 2).await;
         let taps = hid::plan(&"x".repeat(2000), hid::Layout::Us).taps;
         let (typed, ended) = tokio::join!(
             c.type_taps(&taps, Duration::from_millis(5), |_| {}),
@@ -707,7 +781,7 @@ async fn disconnect_lets_go_of_the_keys_stops_typing_and_then_logs_out() {
         assert!(ended.is_ok());
         assert!(!matches!(typed, Ok(t) if t.sent == taps.len()));
         assert!(c.end().await.is_ok());
-        let s = f.seen.lock().unwrap();
+        let s = seen.lock().unwrap();
         assert_eq!(s.logouts, 1, "once");
         assert_eq!(s.messages[s.before_logout - 1], Ilo.key_message([0; 8]));
         assert_eq!(s.messages.len(), s.before_logout, "nothing after it");
@@ -979,6 +1053,8 @@ fn offline_with(keys: KeyOptions, events: WebSink) -> Arc<Console> {
             type_stop: watch::channel(0).0,
             take_over: AtomicBool::new(false),
             notice: Mutex::default(),
+            gone: AtomicBool::new(false),
+            seen: Mutex::new(Instant::now()),
             sockets: Arc::new(Semaphore::new(MAX_SOCKETS)),
             page_loads: AtomicU64::new(0),
             stop: watch::channel(false).0,
@@ -1866,6 +1942,7 @@ const SEVEN: Behaviour = Behaviour {
     decoder: None,
     no_socket: 0,
     short: 0,
+    limit: 0,
 };
 
 #[tokio::test]
@@ -2011,7 +2088,7 @@ async fn a_missing_decoder_or_socket_is_told() {
     assert!(socket(&c, "/wss/ircport", &c.origin()).await.is_err());
     let last = steps_of(&log).last().copied();
     assert_eq!(last, Some(("socket", Some("socket_refused"), Some(403))));
-    assert_eq!(refusals(&log).len(), 1);
+    until("told", || refusals(&log).len() == 1).await;
     c.close().await;
 }
 
@@ -2202,4 +2279,352 @@ async fn an_unknown_console_in_use_is_never_taken() {
     until("told", || refusals(&log) == [ErrorKind::InUse]).await;
     assert_eq!(f.seen.lock().unwrap().hellos[0][16], 0, "a plain open");
     c.close().await;
+}
+
+// ------------------------------------------------------------------ staying signed in
+
+/// A made-up iLO without a network, so hours pass at once on the paused clock.
+struct Far {
+    tls: tokio_rustls::TlsAcceptor,
+    seen: Arc<Mutex<Seen>>,
+    b: Behaviour,
+    /// Connections made; `down` = none is possible.
+    dials: AtomicU64,
+    down: AtomicBool,
+}
+
+struct FarDial(Arc<Far>);
+#[async_trait]
+impl Dial for FarDial {
+    async fn dial(&self) -> Result<(BoxStream, String)> {
+        let f = &self.0;
+        f.dials.fetch_add(1, Ordering::SeqCst);
+        ensure!(!f.down.load(Ordering::SeqCst), "no way there");
+        let (a, z) = tokio::io::duplex(1 << 16);
+        tokio::spawn(serve(z, f.tls.clone(), f.seen.clone(), f.b));
+        Ok((Box::new(a), String::new()))
+    }
+}
+
+struct Tab {
+    far: Arc<Far>,
+    c: Arc<Console>,
+    log: Events,
+    /// The page's sockets: picture and input, then notices.
+    page: Vec<Pipe>,
+}
+
+const MINUTE: Duration = Duration::from_secs(60);
+const HALF_HOUR: Behaviour = Behaviour {
+    kind: "",
+    limit: 30,
+    ..SEVEN
+};
+
+/// A socket of the page's, through the relay as `upgrade` does it.
+async fn page_socket(c: &Arc<Console>, channel: u8) -> Pipe {
+    let (a, z) = tokio::io::duplex(1 << 16);
+    let mut page = WebSocketStream::from_raw_socket(a, Role::Client, None).await;
+    let local = WebSocketStream::from_raw_socket(z, Role::Server, None).await;
+    let i = c.inner.clone();
+    let cookie = i.vendor.cookie(&i.keys.real);
+    let up = i.up.socket("/wss/ircport", &cookie).await.unwrap();
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = relay(&i, SocketKind::Console, local, up) => {}
+            _ = stopped(i.stop.subscribe()) => {}
+        }
+    });
+    let first = hello(&c.inner.keys.stand_in, 0, channel);
+    page.send(Message::binary(first)).await.unwrap();
+    page.next().await.unwrap().unwrap();
+    page
+}
+
+async fn signed_in(b: Behaviour, keep: bool) -> Tab {
+    let far = Arc::new(Far {
+        tls: tls_server(),
+        seen: Arc::default(),
+        b,
+        dials: AtomicU64::new(0),
+        down: AtomicBool::new(false),
+    });
+    let (mut t, log) = target(1, PASSWORD, None);
+    t.dial = Arc::new(FarDial(far.clone()));
+    let every = t.vendor.keep_alive().filter(|_| keep);
+    let c = Console::open_keeping(t, every).await;
+    let c = c.map_err(|e| e.message).unwrap();
+    let page = vec![];
+    Tab { far, c, log, page }
+}
+
+async fn tab(b: Behaviour, keep: bool) -> Tab {
+    let mut t = signed_in(b, keep).await;
+    t.page = vec![page_socket(&t.c, 0).await, page_socket(&t.c, 1).await];
+    assert!(t.c.connected());
+    t
+}
+
+impl Tab {
+    fn seen(&self) -> std::sync::MutexGuard<'_, Seen> {
+        self.far.seen.lock().unwrap()
+    }
+    /// How the console ended, if it did.
+    fn ends(&self) -> Vec<Option<ErrorKind>> {
+        let log = self.log.lock().unwrap();
+        log.iter()
+            .filter_map(|e| match e {
+                WebEvent::Closed(e) => Some(e.as_ref().map(|e| e.kind)),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// The page sends nothing in all that time, as one in a hidden tab does.
+#[tokio::test(start_paused = true)]
+async fn an_open_console_stays_signed_in_for_hours() {
+    let t = tab(HALF_HOUR, true).await;
+    tokio::time::sleep(6 * 60 * MINUTE).await;
+    assert!(t.c.connected());
+    assert_eq!(t.ends(), []);
+    let reads = t.seen().reads();
+    // Each one by the connection's own way there (a jump host, say).
+    assert!(t.far.dials.load(Ordering::SeqCst) as usize > reads);
+    assert!((85..=92).contains(&reads), "every 4 minutes: {reads}");
+    {
+        let s = t.seen();
+        assert_eq!((s.logins, s.logouts), (1, 0));
+        // Small reads of its own session only, with the key where it belongs.
+        for r in s.requests.iter().filter(|r| r.1 == SESSION) {
+            assert_eq!((r.0.as_str(), r.3.len()), ("GET", 0));
+            assert_eq!(r.2["x-auth-token"], REAL_KEY);
+        }
+    }
+    t.c.close().await;
+    assert_eq!(t.seen().logouts, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn without_the_reads_the_ilo_ends_it_after_half_an_hour() {
+    let t = tab(HALF_HOUR, false).await;
+    tokio::time::sleep(29 * MINUTE).await;
+    assert!(t.c.connected());
+    tokio::time::sleep(2 * MINUTE).await;
+    assert!(!t.c.connected());
+    assert_eq!(t.ends(), [Some(ErrorKind::SessionEnded)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn three_consoles_keep_their_own_sign_ins() {
+    let mut all = Vec::new();
+    for _ in 0..3 {
+        all.push(tab(HALF_HOUR, true).await);
+        tokio::time::sleep(MINUTE).await;
+    }
+    tokio::time::sleep(60 * MINUTE).await;
+    all[1].c.close().await;
+    let reads = all[1].seen().reads();
+    tokio::time::sleep(120 * MINUTE).await;
+    for i in [0, 2] {
+        assert!(all[i].c.connected());
+        assert!(all[i].seen().reads() > 40);
+    }
+    let s = all[1].seen();
+    assert_eq!((s.reads(), s.logouts), (reads, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn nothing_is_read_after_the_end_or_without_a_console() {
+    // Disconnect, closing the tab and quitting all come to `end`; a dropped one stops too.
+    for drop_it in [false, true] {
+        let Tab { far, c, page, .. } = tab(HALF_HOUR, true).await;
+        tokio::time::sleep(10 * MINUTE).await;
+        if !drop_it {
+            c.end().await.unwrap();
+        }
+        drop((c, page));
+        let asked = far.seen.lock().unwrap().requests.len();
+        let dials = far.dials.load(Ordering::SeqCst);
+        tokio::time::sleep(60 * MINUTE).await;
+        assert_eq!(far.seen.lock().unwrap().requests.len(), asked);
+        assert_eq!(far.dials.load(Ordering::SeqCst), dials);
+    }
+    // Signed in, but the page never opened its console: left to run out.
+    let t = signed_in(HALF_HOUR, true).await;
+    let before = t.seen().requests.len();
+    tokio::time::sleep(60 * MINUTE).await;
+    assert_eq!(t.seen().requests.len(), before);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_page_connecting_again_does_not_interrupt_it() {
+    let mut t = tab(HALF_HOUR, true).await;
+    for _ in 0..12 {
+        tokio::time::sleep(10 * MINUTE).await;
+        t.page.clear();
+        tokio::time::sleep(MINUTE).await;
+        t.page = vec![page_socket(&t.c, 0).await, page_socket(&t.c, 1).await];
+    }
+    assert!(t.c.connected());
+    assert_eq!(t.seen().logins, 1);
+    assert!(t.seen().reads() > 28);
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_answer_or_a_server_error_never_ends_the_picture() {
+    for says in [0, 500, 503] {
+        let t = tab(HALF_HOUR, true).await;
+        t.seen().session_says = Some(says);
+        tokio::time::sleep(6 * MINUTE).await;
+        let tries = t.seen().reads();
+        assert!(tries >= 4, "{says}: again after half a minute, {tries}");
+        tokio::time::sleep(14 * MINUTE).await;
+        let slower = t.seen().reads();
+        assert!(slower <= 11, "{says}: not for ever, {slower}");
+        t.seen().session_says = None;
+        tokio::time::sleep(60 * MINUTE).await;
+        assert!(t.c.connected(), "{says}");
+        assert_eq!(t.ends(), []);
+        assert_eq!(t.seen().logins, 1);
+    }
+    // The way there is gone for a while; the open sockets are not.
+    let t = tab(HALF_HOUR, true).await;
+    t.far.down.store(true, Ordering::SeqCst);
+    tokio::time::sleep(20 * MINUTE).await;
+    t.far.down.store(false, Ordering::SeqCst);
+    tokio::time::sleep(60 * MINUTE).await;
+    assert!(t.c.connected());
+    assert_eq!(t.ends(), []);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_ended_sign_in_leaves_a_working_picture_and_is_named_when_it_closes() {
+    for says in [401, 404] {
+        let t = tab(
+            Behaviour {
+                limit: 0,
+                ..HALF_HOUR
+            },
+            true,
+        )
+        .await;
+        t.seen().session_says = Some(says);
+        let before = t.seen().reads();
+        tokio::time::sleep(60 * MINUTE).await;
+        assert!(t.c.connected());
+        assert_eq!(t.ends(), []);
+        assert_eq!(t.seen().reads(), before + 1, "told once is enough");
+        t.seen().end += 1;
+        tokio::time::sleep(MINUTE).await;
+        assert_eq!(t.ends(), [Some(ErrorKind::SessionEnded)]);
+        assert_eq!(t.seen().logins, 1, "nothing signs in by itself");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_end_of_a_console_is_told_as_it_was() {
+    let plain = Behaviour {
+        limit: 0,
+        ..HALF_HOUR
+    };
+    // (notices socket, what the session read gets, privilege lost, told)
+    for (notices, says, lost, told) in [
+        (true, Some(401), false, Some(ErrorKind::SessionEnded)),
+        (false, Some(401), false, Some(ErrorKind::SessionEnded)),
+        (true, None, true, Some(ErrorKind::NoPrivilege)),
+        (true, Some(0), false, Some(ErrorKind::EndedUnclear)),
+        (true, Some(500), false, Some(ErrorKind::EndedUnclear)),
+        (true, None, false, Some(ErrorKind::EndedUnclear)),
+        // Just lost: the tab's usual tries to connect again.
+        (false, None, false, None),
+        (false, Some(0), false, None),
+    ] {
+        let mut t = tab(plain, true).await;
+        if !notices {
+            t.page.truncate(1);
+        }
+        {
+            let mut s = t.seen();
+            (s.session_says, s.privilege_lost) = (says, lost);
+            s.end += 1;
+        }
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(t.ends(), [told], "{notices} {says:?} {lost}");
+    }
+    // Closed by the user while the iLO is being asked: nothing more is told.
+    let t = tab(plain, true).await;
+    t.seen().session_says = Some(0);
+    t.seen().end += 1;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(!t.c.connected());
+    t.c.close().await;
+    tokio::time::sleep(MINUTE).await;
+    assert_eq!(t.ends(), []);
+}
+
+#[tokio::test]
+async fn a_refused_socket_is_told_with_the_reason_behind_it() {
+    // (session read, privilege lost, by status or by the first answer) → told
+    for (says, lost, kind) in [
+        (Some(401), false, ErrorKind::SessionEnded),
+        (None, true, ErrorKind::NoPrivilege),
+        (None, false, ErrorKind::Other),
+    ] {
+        for answer in [false, true] {
+            let (f, c, log) = opened_all(Behaviour {
+                no_socket: if answer { 0 } else { 401 },
+                hello: if answer { 1 } else { 0 },
+                ..Default::default()
+            })
+            .await;
+            {
+                let mut s = f.seen.lock().unwrap();
+                (s.session_says, s.privilege_lost) = (says, lost);
+            }
+            let ws = socket(&c, "/wss/ircport", &c.origin()).await;
+            assert_eq!(ws.is_ok(), answer);
+            if let Ok(mut ws) = ws {
+                let first = hello(&c.inner.keys.stand_in, 0, 0);
+                ws.send(Message::binary(first)).await.unwrap();
+                next(&mut ws).await;
+            }
+            until("told", || !refusals(&log).is_empty()).await;
+            let kind = match kind {
+                ErrorKind::Other if answer => ErrorKind::TooManySessions,
+                k => k,
+            };
+            assert_eq!(refusals(&log), [kind]);
+            c.close().await;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_sleep_the_sign_in_is_read_at_once() {
+    let t = tab(HALF_HOUR, false).await;
+    let before = t.seen().reads();
+    // The wall clock jumps an hour at the third look; the timers saw nothing of it.
+    let (looks, w0) = (AtomicU64::new(0), SystemTime::now());
+    let start = Instant::now();
+    let wall = move || {
+        let n = looks.fetch_add(1, Ordering::SeqCst);
+        w0 + start.elapsed() + if n >= 3 { 60 * MINUTE } else { Duration::ZERO }
+    };
+    tokio::spawn(keep::run(t.c.inner.clone(), 4 * MINUTE, wall));
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    assert_eq!(t.seen().reads(), before);
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(t.seen().reads(), before + 1);
+    tokio::time::sleep(3 * MINUTE).await;
+    assert_eq!(t.seen().reads(), before + 1, "once");
+}
+
+/// iLO 7, say: looking on is use enough to keep it.
+#[tokio::test(start_paused = true)]
+async fn a_view_only_console_stays_signed_in_too() {
+    let t = tab(Behaviour { limit: 30, ..SEVEN }, true).await;
+    tokio::time::sleep(120 * MINUTE).await;
+    assert!(t.c.connected() && !t.c.inner.input_ok());
+    assert!(t.seen().messages.is_empty());
 }

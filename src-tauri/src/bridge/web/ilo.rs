@@ -5,8 +5,8 @@
 //! view-only, and stops where it differs (`identify`, `sure_of_hello`).
 
 use super::{
-    ApiReply, Channel, ConsoleError, ErrorKind, Hello, Keys, Login, Model, Mouse, SocketKind,
-    Upstream, Vendor,
+    ApiReply, Channel, ConsoleError, ErrorKind, Hello, Keys, Login, Model, Mouse, SessionState,
+    SocketKind, Upstream, Vendor,
 };
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
@@ -22,6 +22,8 @@ pub struct Ilo;
 /// Readable without a login.
 const START: &str = "/redfish/v1/";
 const START_TIMEOUT: Duration = Duration::from_secs(15);
+/// An iLO ends a session that nobody used for 15 minutes at the least (30 unless set).
+const KEEP_ALIVE: Duration = Duration::from_secs(4 * 60);
 const SESSIONS: &str = "/redfish/v1/Sessions/";
 /// Bytes of the first message on a console or virtual media socket.
 const HELLO_LEN: usize = 54;
@@ -254,6 +256,30 @@ impl Vendor for Ilo {
         ))
     }
 
+    fn keep_alive(&self) -> Option<Duration> {
+        Some(KEEP_ALIVE)
+    }
+
+    async fn session(&self, up: &Upstream, login: &Login) -> SessionState {
+        let Ok(h) = auth(&login.token) else {
+            return SessionState::Unknown;
+        };
+        // The session itself: any account may read its own.
+        match up
+            .request(Method::GET, &login.location, h, Bytes::new())
+            .await
+        {
+            Ok(r) if matches!(r.status.as_u16(), 401 | 404) => SessionState::Gone,
+            Ok(r) if r.status.is_success() => {
+                let v: Value = serde_json::from_slice(&r.body).unwrap_or_default();
+                SessionState::Valid {
+                    console: v["Oem"]["Hpe"]["Privileges"]["RemoteConsolePriv"].as_bool(),
+                }
+            }
+            _ => SessionState::Unknown,
+        }
+    }
+
     fn key_header(&self) -> &'static str {
         "x-auth-token"
     }
@@ -378,9 +404,10 @@ impl Vendor for Ilo {
                     ErrorKind::Other,
                     "the iLO closed the console for a firmware update",
                 )),
+                // The same for a missing privilege and for a sign-in that ended.
                 11 if flags == 2 => Some((
-                    ErrorKind::NoPrivilege,
-                    "this iLO account does not have the Remote Console privilege",
+                    ErrorKind::EndedUnclear,
+                    "the iLO closed the console and did not say why. Either Charon's sign-in ended, or this account does not have the Remote Console privilege",
                 )),
                 14 => Some((
                     ErrorKind::NoLicence,
@@ -563,7 +590,7 @@ mod tests {
         assert!(Ilo.notice(&packet(3, 0, &[1])).is_none());
         let mut two = packet(3, 0, &[1]);
         two.extend(packet(11, 2, &[]));
-        assert_eq!(Ilo.notice(&two).unwrap().kind, ErrorKind::NoPrivilege);
+        assert_eq!(Ilo.notice(&two).unwrap().kind, ErrorKind::EndedUnclear);
         assert_eq!(
             Ilo.notice(&packet(14, 0, &[])).unwrap().kind,
             ErrorKind::NoLicence

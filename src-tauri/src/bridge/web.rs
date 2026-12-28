@@ -21,6 +21,8 @@
 //!   input at all, not even "all keys up", until the user allows it for this connection
 //!   (`allow_input`). The page may only read. It is never taken over from someone else,
 //!   and gets no first message unless its layout is exactly the known one.
+//! - **Staying signed in:** while the console is open Rust reads the session every few
+//!   minutes, and asks for it before saying why a console ended (`web/keep.rs`).
 //! - **Steps:** how far a connection got is reported as it happens (`web/steps.rs`).
 //!
 //! What is particular to a vendor is in a `Vendor` (`web/ilo.rs`). Nothing here logs
@@ -42,7 +44,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, watch, Semaphore};
 use tokio::time::Instant;
@@ -55,6 +57,7 @@ use zeroize::Zeroizing;
 
 pub mod hid;
 pub mod ilo;
+mod keep;
 pub mod keys;
 pub mod steps;
 
@@ -95,6 +98,10 @@ pub enum ErrorKind {
     PageFailed,
     /// The console speaks in a way Charon doesn't know.
     OtherFormat,
+    /// The server ended the sign-in, and the console with it.
+    SessionEnded,
+    /// The server ended the console: the sign-in or a missing privilege, it can't be told.
+    EndedUnclear,
     Other,
 }
 
@@ -109,6 +116,8 @@ impl ErrorKind {
             Self::TooManySessions => "too_many_sessions",
             Self::PageFailed => "page_failed",
             Self::OtherFormat => "other_format",
+            Self::SessionEnded => "session_ended",
+            Self::EndedUnclear => "ended_unclear",
             Self::Other => "error",
         }
     }
@@ -142,6 +151,18 @@ impl From<anyhow::Error> for ConsoleError {
 pub struct Login {
     pub token: Zeroizing<String>,
     pub location: String,
+}
+
+/// What the server says about a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionState {
+    /// It holds. `console` = whether its account may use the console, if that was told.
+    Valid {
+        console: Option<bool>,
+    },
+    Gone,
+    /// No answer, or none that says.
+    Unknown,
 }
 
 /// The real session key and what the page has instead (same length).
@@ -200,6 +221,11 @@ pub trait Vendor: Send + Sync {
     /// Reasons the console can't work, known before opening it.
     async fn check(&self, up: &Upstream, login: &Login) -> std::result::Result<(), ConsoleError>;
     async fn logout(&self, up: &Upstream, login: &Login) -> Result<()>;
+    /// How often an open console's session has to be read for the server to keep it;
+    /// None = it needs nothing.
+    fn keep_alive(&self) -> Option<Duration>;
+    /// One small read of the session, which counts as use.
+    async fn session(&self, up: &Upstream, login: &Login) -> SessionState;
     /// The request header that carries the session key.
     fn key_header(&self) -> &'static str;
     /// The Cookie header the server expects.
@@ -678,6 +704,10 @@ struct Inner {
     /// The user chose to take the console from whoever has it; good for one try.
     take_over: AtomicBool,
     notice: Mutex<Option<ConsoleError>>,
+    /// The sign-in is over on the server. The picture may still be there.
+    gone: AtomicBool,
+    /// When the console was last open (at first: when the sign-in was done).
+    seen: Mutex<Instant>,
     sockets: Arc<Semaphore>,
     page_loads: AtomicU64,
     stop: watch::Sender<bool>,
@@ -715,6 +745,14 @@ pub struct Console {
 impl Console {
     /// Log in to the server and start the proxy.
     pub async fn open(t: Target) -> std::result::Result<Arc<Self>, ConsoleError> {
+        let keep = t.vendor.keep_alive();
+        Self::open_keeping(t, keep).await
+    }
+
+    async fn open_keeping(
+        t: Target,
+        keep: Option<Duration>,
+    ) -> std::result::Result<Arc<Self>, ConsoleError> {
         let up = Upstream::new(
             t.vendor.name(),
             &t.host,
@@ -789,6 +827,8 @@ impl Console {
             type_stop: watch::channel(0).0,
             take_over: AtomicBool::new(false),
             notice: Mutex::default(),
+            gone: AtomicBool::new(false),
+            seen: Mutex::new(Instant::now()),
             sockets: Arc::new(Semaphore::new(MAX_SOCKETS)),
             page_loads: AtomicU64::new(0),
             stop: watch::channel(false).0,
@@ -796,6 +836,9 @@ impl Console {
             allowed: AtomicBool::new(false),
         });
         tokio::spawn(accept(listener, inner.clone()));
+        if let Some(every) = keep {
+            tokio::spawn(keep::run(inner.clone(), every, SystemTime::now));
+        }
         Ok(Arc::new(Self {
             inner,
             closed: Default::default(),
@@ -1478,7 +1521,7 @@ async fn upgrade(
                     None => Why::NoConnection,
                 };
                 inner.step(StepNote::failed(Step::Socket, why).http(status.unwrap_or(0)));
-                (inner.events)(WebEvent::Refused(ConsoleError::other(format!("{e:#}"))));
+                refused(&inner, ConsoleError::other(format!("{e:#}")));
             }
             return Err((StatusCode::BAD_GATEWAY, "Charon could not reach the server"));
         }
@@ -1531,27 +1574,65 @@ fn key_up_note(
 }
 
 /// Clears the tab's input socket and reports its end, however the relay ends.
-struct InputOpen<'a> {
-    inner: &'a Inner,
+struct InputOpen {
+    inner: Arc<Inner>,
     id: u64,
 }
 
-impl Drop for InputOpen<'_> {
+impl Drop for InputOpen {
     fn drop(&mut self) {
         let mut input = self.inner.input.lock().unwrap();
         if input.as_ref().is_some_and(|i| i.0 == self.id) {
             *input = None;
             drop(input);
-            if !*self.inner.stop.borrow() {
-                let why = self.inner.notice.lock().unwrap().take();
-                (self.inner.events)(WebEvent::Closed(why));
+            *self.inner.seen.lock().unwrap() = Instant::now();
+            // Not when Charon itself is ending.
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(tell_closed(self.inner.clone()));
             }
         }
     }
 }
 
+async fn tell_closed(inner: Arc<Inner>) {
+    if *inner.stop.borrow() {
+        return;
+    }
+    let Some(why) = keep::why(
+        &inner,
+        || inner.notice.lock().unwrap().clone(),
+        |k| k == ErrorKind::EndedUnclear,
+    )
+    .await
+    else {
+        return;
+    };
+    // The page may have connected again while the server was asked.
+    if inner.input.lock().unwrap().is_none() && !*inner.stop.borrow() {
+        (inner.events)(WebEvent::Closed(why));
+    }
+}
+
+/// The server refused the console socket: tell the tab, after a look whether the sign-in
+/// is what failed.
+fn refused(inner: &Arc<Inner>, e: ConsoleError) {
+    let open = |k| matches!(k, ErrorKind::Other | ErrorKind::TooManySessions);
+    if !open(e.kind) {
+        (inner.events)(WebEvent::Refused(e));
+        return;
+    }
+    let inner = inner.clone();
+    tokio::spawn(async move {
+        if let Some(Some(e)) = keep::why(&inner, || Some(e.clone()), open).await {
+            if !*inner.stop.borrow() {
+                (inner.events)(WebEvent::Refused(e));
+            }
+        }
+    });
+}
+
 async fn relay<P, U>(
-    inner: &Inner,
+    inner: &Arc<Inner>,
     kind: SocketKind,
     page: WebSocketStream<P>,
     up: WebSocketStream<U>,
@@ -1791,12 +1872,15 @@ where
                             opened.store(true, Ordering::Relaxed);
                             *inner.input.lock().unwrap() = Some((id, tx));
                         }
-                        open = Some(InputOpen { inner, id });
+                        open = Some(InputOpen {
+                            inner: inner.clone(),
+                            id,
+                        });
                         (inner.events)(WebEvent::Connected);
                     }
                     Hello::Refused(e) => {
                         inner.step(StepNote::failed(Step::FirstMessage, Why::Told(e.kind)));
-                        (inner.events)(WebEvent::Refused(e));
+                        refused(inner, e);
                     }
                 },
                 Channel::Notices if greeted => {

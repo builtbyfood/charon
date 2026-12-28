@@ -290,3 +290,12 @@ fn results_and_logs_hold_no_secrets() {
         }
     }
 }
+
+#[test]
+fn a_console_the_ilo_ended_has_a_reason() {
+    let of = |code| super::reason(State::Closed, Some(code)).unwrap();
+    assert!(of("session_ended").contains("ended Charon's sign-in"));
+    assert!(!of("session_ended").contains("privilege"));
+    assert!(of("ended_unclear").contains("sign-in ended, or"));
+    assert_eq!(State::Closed.words(), ("disconnected", None));
+}

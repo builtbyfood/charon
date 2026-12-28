@@ -54,6 +54,8 @@ const WHY: Record<string, string> = {
   console_disabled: "remote console turned off",
   in_use: "someone else is using the console",
   too_many_sessions: "no free session",
+  session_ended: "the iLO ended the sign-in",
+  ended_unclear: "closed by the iLO, reason unclear",
   error: "refused by the iLO",
 };
 

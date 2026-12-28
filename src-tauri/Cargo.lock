@@ -732,7 +732,7 @@ dependencies = [
 
 [[package]]
 name = "charon"
-version = "0.11.4"
+version = "0.11.5"
 dependencies = [
  "aes 0.8.4",
  "age",
