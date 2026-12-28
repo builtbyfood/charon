@@ -22,6 +22,14 @@ export function worthRetrying(o: { clean: boolean; wasUp: boolean; why: string }
   return !/password|logon fail|authentication|refused the login|certificate/i.test(o.why);
 }
 
+/** What to do about a refused `desktop_connect` (OpenError.kind): "ask" for the login
+ *  again, "stop" (trying again by itself can't help, and an iLO blocks repeated
+ *  failures), or "other" (a network error: the usual retry rules). */
+export function refusalKind(kind: string): "ask" | "stop" | "other" {
+  if (kind === "need_credential" || kind === "wrong_password") return "ask";
+  return ["no_licence", "no_privilege", "console_disabled", "too_many_sessions", "in_use", "type_changed"].includes(kind) ? "stop" : "other";
+}
+
 /** "reconnecting in 4s (2/5)" */
 export function retryText(r: Retry, now: number): string {
   return `reconnecting in ${Math.max(0, Math.ceil((r.at - now) / 1000))}s (${r.attempt}/${DELAYS_MS.length})`;

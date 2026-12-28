@@ -79,10 +79,16 @@ pub fn get_profile(state: State<'_, AppState>) -> crate::profile::Profile {
 
 /// Full replace + write to data/profiles/<name>.toml.
 #[tauri::command]
-pub fn save_profile(state: State<'_, AppState>, profile: crate::profile::Profile) -> CmdResult<()> {
+pub fn save_profile(
+    state: State<'_, AppState>,
+    mut profile: crate::profile::Profile,
+) -> CmdResult<()> {
+    let mut current = state.profile.write().unwrap();
+    // The window's copy may be older than what the MCP commands changed.
+    profile.mcp.keep_server_settings(&current.mcp);
     crate::profile::save(&state.paths.data_dir, &profile).map_err(err)?;
     crate::repaint::configure(&profile.terminal.linux_repaint);
-    *state.profile.write().unwrap() = profile;
+    *current = profile;
     Ok(())
 }
 
@@ -279,7 +285,8 @@ pub async fn session_shells(state: State<'_, AppState>, id: String) -> CmdResult
 /// with", so the UI can ask for a password inline instead of showing an error.
 #[derive(Serialize)]
 pub struct OpenError {
-    /// "need_credential" | "hostkey_changed" | "error"
+    /// "need_credential" | "hostkey_changed" | "type_changed" | "error", or why an iLO refused
+    /// (`bridge::web::ErrorKind`: "wrong_password", "no_licence", …).
     pub kind: &'static str,
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -290,7 +297,33 @@ pub struct OpenError {
     pub user: Option<String>,
 }
 
+/// A saved node's effective settings, for a tab that opens it as `kind`.
+fn settings_for(
+    store: &crate::connections::Store,
+    id: &str,
+    kind: &str,
+) -> Result<crate::connections::Settings, OpenError> {
+    if let Some(now) = store.retyped(id, kind).map_err(OpenError::other)? {
+        return Err(OpenError::retyped(&now));
+    }
+    store.effective(id).map_err(OpenError::other)
+}
+
 impl OpenError {
+    /// The tab's type isn't the saved connection's any more. Nothing is opened: the
+    /// settings and the login are meant for the new type.
+    fn retyped(now: &crate::connections::Kind) -> Self {
+        Self {
+            kind: "type_changed",
+            message: format!(
+                "This connection is {} now. Press Reconnect to open it as that.",
+                now.named()
+            ),
+            hostkey: None,
+            user: None,
+        }
+    }
+
     fn other<E: std::fmt::Display>(e: E) -> Self {
         Self {
             kind: "error",
@@ -346,12 +379,7 @@ pub async fn session_open_ssh(
 ) -> Result<SessionInfo, OpenError> {
     // Resolve saved node → effective settings, quick-connect fields override.
     let eff = match &req.node_id {
-        Some(id) => state
-            .store
-            .lock()
-            .await
-            .effective(id)
-            .map_err(OpenError::other)?,
+        Some(id) => settings_for(&*state.store.lock().await, id, "ssh")?,
         None => Default::default(),
     };
     let saved_forwards = crate::forwards::effective(&eff);
@@ -431,14 +459,20 @@ pub async fn session_open_ssh(
         shell: shell.clone(),
     };
 
-    let sess = SshSession::connect(
+    let connect = SshSession::connect(
         state.sessions.clone(),
         state.hostkeys.clone(),
         id.clone(),
         params,
-    )
-    .await
-    .map_err(OpenError::connect)?;
+    );
+    // Disconnect while it connects (or asks about a host key) ends it here.
+    let sess = state
+        .sessions
+        .off
+        .unless_off(&id, connect)
+        .await
+        .ok_or_else(|| OpenError::other(crate::useroff::refusal(&id)))?
+        .map_err(OpenError::connect)?;
     let mut info = SessionInfo::new(id, format!("{user}@{host}"), "ssh");
     info.shell_integration = eff.shell_integration.unwrap_or(true);
     info.node_id = req.node_id.clone();
@@ -452,7 +486,10 @@ pub async fn session_open_ssh(
             req.forwards.unwrap_or_default(),
         );
     }
-    state.sessions.register(info.clone(), sess).await;
+    if let Err(e) = state.sessions.admit(info.clone(), sess).await {
+        state.forwards.close_session(&info.id);
+        return Err(OpenError::other(e));
+    }
     Ok(info)
 }
 
@@ -473,9 +510,9 @@ pub struct OpenLocal {
 pub async fn session_open_local(
     state: State<'_, AppState>,
     req: OpenLocal,
-) -> CmdResult<SessionInfo> {
+) -> Result<SessionInfo, OpenError> {
     let eff = match &req.node_id {
-        Some(id) => state.store.lock().await.effective(id).map_err(err)?,
+        Some(id) => settings_for(&*state.store.lock().await, id, "local")?,
         None => Default::default(),
     };
     let id = req
@@ -493,10 +530,10 @@ pub async fn session_open_local(
             crate::local::Elevation::NewWindow { why } => {
                 // Best we can do: an elevated console of its own, and say why.
                 #[cfg(windows)]
-                crate::local::open_elevated_window(&shell).map_err(err)?;
-                return Err(format!(
+                crate::local::open_elevated_window(&shell).map_err(OpenError::other)?;
+                return Err(OpenError::other(format!(
                     "{why}. An elevated ConPTY cannot be embedded from a non-elevated process, so the shell was opened in its own window instead."
-                ));
+                )));
             }
         }
     } else {
@@ -531,8 +568,8 @@ pub async fn session_open_local(
         sudo_password,
         shell_name,
     };
-    let sess =
-        LocalSession::spawn(state.sessions.app().clone(), id.clone(), params).map_err(err)?;
+    let sess = LocalSession::spawn(state.sessions.app().clone(), id.clone(), params)
+        .map_err(OpenError::other)?;
     let title = if req.admin {
         format!("{} (admin)", basename(&shell))
     } else {
@@ -548,7 +585,11 @@ pub async fn session_open_local(
     // Local shells get shell-integration too (only injected when a known shell is
     // detected from the prompt — pwsh/bash/zsh; cmd.exe is left alone).
     info.shell_integration = eff.shell_integration.unwrap_or(true);
-    state.sessions.register(info.clone(), sess).await;
+    state
+        .sessions
+        .admit(info.clone(), sess)
+        .await
+        .map_err(OpenError::other)?;
     Ok(info)
 }
 
@@ -574,9 +615,9 @@ pub struct OpenSerial {
 pub async fn session_open_serial(
     state: State<'_, AppState>,
     req: OpenSerial,
-) -> CmdResult<SessionInfo> {
+) -> Result<SessionInfo, OpenError> {
     let eff = match &req.node_id {
-        Some(id) => state.store.lock().await.effective(id).map_err(err)?,
+        Some(id) => settings_for(&*state.store.lock().await, id, "serial")?,
         None => Default::default(),
     };
     let settings = req.serial.or(eff.serial).unwrap_or_default();
@@ -584,10 +625,14 @@ pub async fn session_open_serial(
         .id
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let sess =
-        SerialSession::open(state.sessions.app().clone(), id.clone(), &settings).map_err(err)?;
+    let sess = SerialSession::open(state.sessions.app().clone(), id.clone(), &settings)
+        .map_err(OpenError::other)?;
     let info = SessionInfo::new(id, settings.label(), "serial");
-    state.sessions.register(info.clone(), sess).await;
+    state
+        .sessions
+        .admit(info.clone(), sess)
+        .await
+        .map_err(OpenError::other)?;
     Ok(info)
 }
 
@@ -764,13 +809,33 @@ pub async fn session_resize(
 
 #[tauri::command]
 pub async fn session_close(state: State<'_, AppState>, id: String) -> CmdResult<()> {
-    state.forwards.close_session(&id);
-    if let Ok(s) = state.sessions.get(&id).await {
-        let _ = s.close().await;
-    }
-    state.sessions.remove(&id).await;
-    crate::session::SessionManager::release(state.sessions.app(), &id);
+    state.mcp.tabs.remove(&id);
+    end_session(&state, &id).await;
     Ok(())
+}
+
+/// The user disconnected a terminal tab that stays open: as closing it, but a connect
+/// under way or waiting for a host key answer ends too, and an agent that calls on the
+/// session is told by whom it was ended (`useroff.rs`). Reconnect starts a new session.
+#[tauri::command]
+pub async fn session_disconnect(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    state.sessions.off.mark(&id);
+    state.sessions.cancel_hostkey_prompt(&id).await;
+    end_session(&state, &id).await;
+    tracing::info!(session = %id, "disconnected by the user");
+    Ok(())
+}
+
+/// End a session and everything that is only its own: forwards, an agent's claim, root
+/// SFTP, the connection with its jump hosts (or the shell, or the port).
+async fn end_session(state: &AppState, id: &str) {
+    state.forwards.close_session(id);
+    if state.mcp.claims.forget(id) {
+        crate::mcp::claims_changed(state.sessions.app(), &state.mcp);
+    }
+    state.sudo_fs.lock().await.remove(id);
+    state.sessions.end(id).await;
+    crate::session::SessionManager::release(state.sessions.app(), id);
 }
 
 // ---- moving a tab between windows (tabmove.rs)
@@ -1039,6 +1104,46 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    /// A tab opens its saved connection only as the type it has now: each pair.
+    #[test]
+    fn a_connection_opens_only_as_the_type_it_is_now() {
+        const ALL: [Kind; 6] = [
+            Kind::Ssh,
+            Kind::Local,
+            Kind::Serial,
+            Kind::Rdp,
+            Kind::Vnc,
+            Kind::Ilo,
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("t.db")).unwrap();
+        for now in &ALL {
+            store
+                .upsert(&Node {
+                    id: "n".into(),
+                    kind: now.clone(),
+                    name: "n".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+            for tab in &ALL {
+                match settings_for(&store, "n", tab.word()) {
+                    Ok(_) => assert_eq!(now, tab),
+                    Err(e) => {
+                        assert_ne!(now, tab);
+                        assert_eq!(e.kind, "type_changed");
+                        assert!(e.message.contains(now.named()), "{}", e.message);
+                    }
+                }
+            }
+        }
+        // A deleted one is an error of its own, as before.
+        assert_ne!(
+            settings_for(&store, "gone", "ssh").err().map(|e| e.kind),
+            Some("type_changed")
+        );
     }
 
     #[test]
@@ -1852,23 +1957,38 @@ pub async fn help_fetch(
 pub struct McpStatus {
     pub enabled: bool,
     pub running: bool,
+    /// Where the server listens now.
     pub port: Option<u16>,
+    /// The port in the settings; 0 = none chosen yet.
+    pub saved_port: u16,
+    /// The saved port is taken: `port` is a temporary one.
+    pub busy: Option<crate::mcp::steady::Busy>,
     pub token: String,
+    pub token_kept: Option<crate::mcp::steady::Kept>,
+    pub new_token_at_start: bool,
+    /// The chosen port could not be saved: why.
+    pub port_unsaved: Option<String>,
     pub default_tier: String,
 }
 
 #[tauri::command]
 pub async fn mcp_status(state: State<'_, AppState>) -> CmdResult<McpStatus> {
-    let (enabled, default_tier) = {
-        let p = state.profile.read().unwrap();
-        (p.mcp.enabled, p.mcp.default_tier.clone())
-    };
+    let m = state.profile.read().unwrap().mcp.clone();
+    // Whoever never turned the server on gets no token file.
+    if m.enabled || crate::mcp::steady::has_token(&state.paths.data_dir) {
+        crate::mcp::load_token(&state).await;
+    }
     Ok(McpStatus {
-        enabled,
+        enabled: m.enabled,
         running: state.mcp.is_running(),
         port: *state.mcp.port.lock().await,
+        saved_port: m.port,
+        busy: state.mcp.port_busy.lock().await.clone(),
         token: state.mcp.token.lock().await.clone(),
-        default_tier,
+        token_kept: state.mcp.token_kept.lock().await.clone(),
+        new_token_at_start: m.new_token_at_start,
+        port_unsaved: state.mcp.port_unsaved.lock().await.clone(),
+        default_tier: m.default_tier,
     })
 }
 
@@ -1879,33 +1999,117 @@ pub async fn mcp_set_enabled(
     state: State<'_, AppState>,
     enabled: bool,
 ) -> CmdResult<McpStatus> {
-    let port = {
-        let mut p = state.profile.write().unwrap();
-        p.mcp.enabled = enabled;
-        crate::profile::save(&state.paths.data_dir, &p).map_err(err)?;
-        p.mcp.port
-    };
+    crate::mcp::change_settings(&state, |m| m.enabled = enabled).map_err(err)?;
     if enabled {
-        crate::mcp::start(&app, &state, port).await.map_err(err)?;
+        crate::mcp::start(&app, &state, crate::mcp::steady::SHORT_PATIENCE)
+            .await
+            .map_err(err)?;
     } else {
         crate::mcp::stop(&state).await;
     }
     mcp_status(state).await
 }
 
-/// New per-launch bearer token; restarts the endpoint so it takes effect.
+/// Stop and start a running server, so that a new port or token takes effect.
+async fn mcp_restart(app: &tauri::AppHandle, state: &AppState) -> CmdResult<()> {
+    if state.mcp.is_running() {
+        crate::mcp::stop(state).await;
+        crate::mcp::start(app, state, crate::mcp::steady::SHORT_PATIENCE)
+            .await
+            .map_err(err)?;
+    }
+    Ok(())
+}
+
+/// New bearer token; restarts the endpoint so it takes effect. The old one is refused
+/// from then on, also on connections that are open.
 #[tauri::command]
 pub async fn mcp_regen_token(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> CmdResult<McpStatus> {
-    *state.mcp.token.lock().await = crate::mcp::gen_token();
-    if state.mcp.is_running() {
-        crate::mcp::stop(&state).await;
-        let port = state.profile.read().unwrap().mcp.port;
-        crate::mcp::start(&app, &state, port).await.map_err(err)?;
-    }
+    crate::mcp::new_token(&state).await;
+    mcp_restart(&app, &state).await?;
     mcp_status(state).await
+}
+
+/// Change the saved port: `port`, or a new free one (None). If the saved port was taken,
+/// the token changes too: another copy of Charon may have the same one (a copied data
+/// folder), or a client may have sent it to the program that took the port.
+#[tauri::command]
+pub async fn mcp_set_port(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    port: Option<u32>,
+) -> CmdResult<McpStatus> {
+    use crate::mcp::steady;
+    let saved = state.profile.read().unwrap().mcp.port;
+    let was_busy = state.mcp.port_busy.lock().await.is_some();
+    let new = match port {
+        Some(p) => steady::valid_port(p)?,
+        None => steady::choose_port(saved)?,
+    };
+    if new == saved {
+        return mcp_status(state).await;
+    }
+    // A free one, except the temporary port it runs on now: that one is free once it stops.
+    if *state.mcp.port.lock().await != Some(new) {
+        if let Err(b) = steady::bind(new) {
+            return Err(match (b.reserved, b.program) {
+                (true, _) => format!("port {new} is reserved by the system"),
+                (_, Some(p)) => format!("port {new} is in use by {p}"),
+                _ => format!("port {new} is in use"),
+            });
+        }
+    }
+    crate::mcp::change_settings(&state, |m| m.port = new).map_err(err)?;
+    *state.mcp.port_unsaved.lock().await = None;
+    if was_busy {
+        crate::mcp::new_token(&state).await;
+    }
+    mcp_restart(&app, &state).await?;
+    mcp_status(state).await
+}
+
+/// Try the saved port again after it was taken.
+#[tauri::command]
+pub async fn mcp_retry_port(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> CmdResult<McpStatus> {
+    mcp_restart(&app, &state).await?;
+    mcp_status(state).await
+}
+
+/// "New token at every start". The token in use stays for this run.
+#[tauri::command]
+pub async fn mcp_new_token_at_start(state: State<'_, AppState>, on: bool) -> CmdResult<McpStatus> {
+    crate::mcp::load_token(&state).await;
+    crate::mcp::change_settings(&state, |m| m.new_token_at_start = on).map_err(err)?;
+    crate::mcp::keep_token(&state, !on).await.map_err(err)?;
+    mcp_status(state).await
+}
+
+/// Session claims held by MCP clients (`mcp:claims` carries changes).
+#[tauri::command]
+pub fn mcp_claims(state: State<'_, AppState>) -> Vec<crate::mcp::claims::ClaimView> {
+    state.mcp.claims.list()
+}
+
+/// The user takes a claimed session back (Take over / Release); `session` None = all.
+/// The holder's next call on it fails with "session reclaimed by user".
+#[tauri::command]
+pub fn mcp_claim_release(state: State<'_, AppState>, session: Option<String>) -> CmdResult<()> {
+    // Nor may the client close the tab any more, if it opened it.
+    state.mcp.tabs.disown(session.as_deref());
+    let changed = match session {
+        Some(s) => state.mcp.claims.takeover(&s),
+        None => !state.mcp.claims.takeover_all().is_empty(),
+    };
+    if changed {
+        crate::mcp::claims_changed(state.sessions.app(), &state.mcp);
+    }
+    Ok(())
 }
 
 /// The MCP tier an agent gets on this session (the activity overlay shows it).
@@ -1991,6 +2195,18 @@ pub async fn agent_terminal(
         .map_err(err)
 }
 
+/// The terminal tab of an interactive agent session connected (its hooks then claim it).
+#[tauri::command]
+pub fn agent_terminal_tab(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    agent_id: String,
+    session: String,
+) -> CmdResult<()> {
+    crate::agents::app::terminal_tab(&app, &state, &agent_id, &session);
+    Ok(())
+}
+
 #[tauri::command]
 pub fn agent_terminal_closed(
     app: tauri::AppHandle,
@@ -2016,7 +2232,8 @@ pub async fn mcp_answer(
 /// mcpServers JSON) or "stdio" (command form). The token is embedded.
 #[tauri::command]
 pub async fn mcp_config(state: State<'_, AppState>, kind: String) -> CmdResult<String> {
-    let port = state.mcp.port.lock().await.unwrap_or(0);
+    crate::mcp::load_token(&state).await;
+    let port = state.profile.read().unwrap().mcp.port;
     let token = state.mcp.token.lock().await.clone();
     let exe = std::env::current_exe()
         .map(|p| p.display().to_string())
@@ -2025,7 +2242,14 @@ pub async fn mcp_config(state: State<'_, AppState>, kind: String) -> CmdResult<S
         "stdio" => serde_json::json!({
             "mcpServers": { "charon": { "command": exe, "args": ["--mcp-stdio"] } }
         }),
-        // Default: HTTP with the bearer token.
+        // Sent to the saved port, the token would reach the program that has taken it.
+        _ if state.mcp.port_busy.lock().await.is_some() => {
+            return Err(format!(
+                "port {port} is taken by another program: try again or choose a new port first"
+            ))
+        }
+        _ if port == 0 => return Err("enable the server first: it has no port yet".into()),
+        // HTTP with the bearer token.
         _ => serde_json::json!({
             "mcpServers": { "charon": {
                 "type": "http",
@@ -2177,7 +2401,7 @@ pub fn forward_parse(
 pub struct DesktopConnect {
     /// The tab's session id (chosen by the UI, kept across reconnects and window moves).
     pub id: String,
-    /// "rdp" | "vnc".
+    /// "rdp" | "vnc" | "ilo".
     pub kind: String,
     pub node_id: Option<String>,
     pub host: Option<String>,
@@ -2189,13 +2413,14 @@ pub struct DesktopConnect {
 
 #[derive(Serialize)]
 pub struct DesktopConnected {
-    /// ws://127.0.0.1:<port>/<kind>/<token>, single use.
+    /// ws://127.0.0.1:<port>/<kind>/<token>, single use. iLO: the console page,
+    /// http://<secret>.localhost:<port>/….
     pub url: String,
     pub host: String,
     pub port: u16,
     pub user: Option<String>,
     /// RDP only: the web client does NLA (CredSSP) itself, so it is handed the
-    /// password for this connection. VNC passwords stay in the bridge.
+    /// password for this connection. VNC and iLO passwords stay in Rust.
     pub password: Option<String>,
     pub settings: crate::desktop::DesktopSettings,
     /// The jump host the connection goes through, if any.
@@ -2209,22 +2434,25 @@ pub struct DesktopConnected {
     pub drives_error: Option<String>,
 }
 
-/// Make a bridge route for one connection attempt of an RDP/VNC tab, registering
-/// the tab's session the first time.
+/// Make a bridge route for one connection attempt of an RDP/VNC tab, or log in to an
+/// iLO and start its console proxy, registering the tab's session the first time.
 #[tauri::command]
 pub async fn desktop_connect(
     state: State<'_, AppState>,
     req: DesktopConnect,
 ) -> Result<DesktopConnected, OpenError> {
-    let kind = match req.kind.as_str() {
-        "rdp" => crate::bridge::Kind::Rdp,
-        "vnc" => crate::bridge::Kind::Vnc,
+    state.mcp.tabs.connecting(&req.id);
+    // None = an iLO, which has a proxy of its own instead of a bridge route.
+    let (kind_str, kind) = match req.kind.as_str() {
+        "rdp" => ("rdp", Some(crate::bridge::Kind::Rdp)),
+        "vnc" => ("vnc", Some(crate::bridge::Kind::Vnc)),
+        "ilo" => ("ilo", None),
         k => return Err(OpenError::other(format!("not a desktop kind: {k:?}"))),
     };
     let (eff, node_name) = match &req.node_id {
         Some(id) => {
             let store = state.store.lock().await;
-            let eff = store.effective(id).map_err(OpenError::other)?;
+            let eff = settings_for(&store, id, &req.kind)?;
             let name = store.get(id).ok().flatten().map(|n| n.name);
             (eff, name)
         }
@@ -2251,8 +2479,9 @@ pub async fn desktop_connect(
         None => match &eff.credential {
             Some(name) => match state.vault.get(name).map_err(OpenError::other)? {
                 Some(mut s) if s.kind == SecretKind::Password => Some(std::mem::take(&mut s.value)),
+                // An SSH key (a folder's, say): ask for a login, as when there is none.
                 Some(_) => {
-                    return Err(OpenError::other(format!(
+                    return Err(need(&format!(
                         "credential {name:?} is a key; {} needs a password",
                         req.kind.to_uppercase()
                     )))
@@ -2262,8 +2491,9 @@ pub async fn desktop_connect(
             None => None,
         },
     };
-    if kind == crate::bridge::Kind::Rdp && (password.is_none() || user.is_none()) {
-        return Err(need("RDP needs a user name and password"));
+    if kind != Some(crate::bridge::Kind::Vnc) && (password.is_none() || user.is_none()) {
+        let what = if kind.is_some() { "RDP" } else { "iLO" };
+        return Err(need(&format!("{what} needs a user name and password")));
     }
 
     // Through the folder's / node's jump host, like SSH. Hops without their own
@@ -2294,11 +2524,6 @@ pub async fn desktop_connect(
             Some(u) => format!("{u}@{host}"),
             None => host.clone(),
         });
-        let kind_str = if kind == crate::bridge::Kind::Rdp {
-            "rdp"
-        } else {
-            "vnc"
-        };
         let mut info = SessionInfo::new(req.id.clone(), title, kind_str);
         info.node_id = req.node_id.clone();
         info.host = Some(host.clone());
@@ -2306,11 +2531,51 @@ pub async fn desktop_connect(
             .sessions
             .register(
                 info,
-                std::sync::Arc::new(crate::desktop::DesktopSession { kind: kind_str }),
+                match kind {
+                    Some(_) => {
+                        std::sync::Arc::new(crate::desktop::DesktopSession { kind: kind_str })
+                    }
+                    None => std::sync::Arc::new(crate::desktop::consoles::ConsoleSession {
+                        id: req.id.clone(),
+                        kind: kind_str,
+                        consoles: state.consoles.clone(),
+                    }),
+                },
             )
             .await;
     }
 
+    let way = crate::desktop::open::Way {
+        id: req.id.clone(),
+        host: host.clone(),
+        port,
+        hops,
+        keepalive,
+    };
+    let Some(kind) = kind else {
+        let keys = key_options(
+            eff.desktop.as_ref().and_then(|d| d.steady_keys),
+            eff.desktop.as_ref().and_then(|d| d.key_hold_ms),
+        );
+        let url = open_console(&state, way, user.clone(), password, keys).await?;
+        let grant = state
+            .mcp
+            .desktop
+            .remaining(&req.id, std::time::Instant::now());
+        tracing::info!(session = %req.id, %host, port, via = ?via, "iLO console ready");
+        return Ok(DesktopConnected {
+            url,
+            host,
+            port,
+            user,
+            password: None,
+            settings: eff.desktop.unwrap_or_default(),
+            via,
+            control: grant.is_some(),
+            control_expires_in_ms: grant.flatten().map(|d| d.as_millis() as u64),
+            drives_error: None,
+        });
+    };
     let bridge = crate::desktop::open::bridge(&state.bridge)
         .await
         .map_err(OpenError::other)?;
@@ -2338,12 +2603,8 @@ pub async fn desktop_connect(
         &state.hostkeys,
         &state.certs,
         crate::desktop::open::RouteSpec {
-            id: req.id.clone(),
+            way,
             kind,
-            host: host.clone(),
-            port,
-            hops,
-            keepalive,
             vnc,
             drives,
         },
@@ -2372,6 +2633,272 @@ pub async fn desktop_connect(
     })
 }
 
+/// Log in to an iLO and start the tab's console proxy; returns the page's address.
+async fn open_console(
+    state: &AppState,
+    way: crate::desktop::open::Way,
+    user: Option<String>,
+    password: Option<String>,
+    keys: crate::bridge::web::KeyOptions,
+) -> Result<String, OpenError> {
+    use crate::bridge::web::{ilo::Ilo, Console, Target};
+    let id = way.id.clone();
+    let (host, port) = (way.host.clone(), way.port);
+    let ticket = state.consoles.begin(&id).await;
+    let (dial, cert) = way.build(&state.sessions, &state.hostkeys, &state.certs);
+    let console = Console::open(Target {
+        vendor: std::sync::Arc::new(Ilo),
+        host,
+        port,
+        dial,
+        cert: Some(cert),
+        user: user.clone().unwrap_or_default(),
+        password: zeroize::Zeroizing::new(password.unwrap_or_default()),
+        parents: crate::desktop::open::origins(),
+        events: crate::desktop::open::console_events(&state.sessions, &id),
+        keys,
+    })
+    .await
+    .map_err(|e| OpenError {
+        kind: e.kind.as_str(),
+        message: e.message,
+        hostkey: None,
+        user,
+    })?;
+    let url = console.url();
+    if !state.consoles.finish(&id, ticket, console).await {
+        return Err(OpenError::other("the tab was closed or connected again"));
+    }
+    Ok(url)
+}
+
+/// The user chose, in the tab's *console in use* dialog, to take the console from
+/// whoever has it. Good for the page's next connection only.
+#[tauri::command]
+pub fn desktop_take_over(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    console(&state, &id)?.allow_take_over().map_err(err)
+}
+
+/// The user confirmed *Allow typing* in the tab of a console Charon doesn't know. For this
+/// connection only. No MCP tool leads here.
+#[tauri::command]
+pub fn desktop_allow_typing(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    console(&state, &id)?.allow_input().map_err(err)
+}
+
+/// The console page failed: end the login now, so no session is left on the server. The
+/// tab stays as it is (unlike `desktop_disconnect`, which is the user's).
+#[tauri::command]
+pub async fn desktop_sign_out(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    state.consoles.close(&id).await.map_err(err)
+}
+
+fn console(state: &AppState, id: &str) -> CmdResult<std::sync::Arc<crate::bridge::web::Console>> {
+    state
+        .consoles
+        .get(id)
+        .ok_or_else(|| "the console is not connected".into())
+}
+
+/// The longest a key is held: well below the 250 ms after which a server may start to
+/// repeat it.
+const MAX_KEY_HOLD_MS: u16 = 100;
+/// Longest pause between two keys of a text.
+const MAX_KEY_DELAY_MS: u16 = 1000;
+/// Longest text sent as keys: about 8 minutes at the usual speed.
+const MAX_TYPED: usize = 20_000;
+
+fn key_options(steady: Option<bool>, hold_ms: Option<u16>) -> crate::bridge::web::KeyOptions {
+    let d = crate::bridge::web::KeyOptions::default();
+    crate::bridge::web::KeyOptions {
+        steady: steady.unwrap_or(d.steady),
+        hold: hold_ms.map_or(d.hold, |ms| {
+            std::time::Duration::from_millis(ms.min(MAX_KEY_HOLD_MS).into())
+        }),
+    }
+}
+
+/// The tab's *steady keys* switch and hold: how the console's keys are sent from now on.
+#[tauri::command]
+pub async fn desktop_steady_keys(
+    state: State<'_, AppState>,
+    id: String,
+    on: bool,
+    hold_ms: Option<u16>,
+) -> CmdResult<()> {
+    let c = console(&state, &id)?;
+    let hold = match hold_ms {
+        Some(n) if n <= 100 => std::time::Duration::from_millis(n.into()),
+        Some(_) => return Err("the key hold is 0 to 100 ms".into()),
+        None => c.keys().hold,
+    };
+    c.set_keys(crate::bridge::web::KeyOptions { steady: on, hold })
+        .await;
+    Ok(())
+}
+
+#[derive(serde::Serialize)]
+pub struct TextCheck {
+    keys: usize,
+    /// Each is an Enter.
+    newlines: usize,
+    /// Characters the layout has no key for.
+    unsupported: Vec<char>,
+    too_long: bool,
+}
+
+/// What Send text would do with a text.
+#[tauri::command]
+pub fn desktop_type_check(text: String, layout: Option<String>) -> CmdResult<TextCheck> {
+    use crate::bridge::web::hid;
+    let text = zeroize::Zeroizing::new(text);
+    let p = hid::plan(&text, hid::Layout::parse(layout.as_deref()).map_err(err)?);
+    Ok(TextCheck {
+        keys: p.taps.len(),
+        newlines: p.newlines,
+        too_long: p.taps.len() > MAX_TYPED,
+        unsupported: p.unsupported,
+    })
+}
+
+#[derive(serde::Deserialize)]
+pub struct TypeReq {
+    id: String,
+    /// The text, or the vault credential whose password is typed. The password is read
+    /// here and never goes to the webview.
+    text: Option<String>,
+    credential: Option<String>,
+    layout: Option<String>,
+    delay_ms: Option<u16>,
+}
+
+#[derive(serde::Serialize)]
+pub struct TypeDone {
+    sent: usize,
+    total: usize,
+    cancelled: bool,
+}
+
+/// Send text (or `desktop_type`): type into an iLO console, one key at a time. Answers
+/// when it is done; `desktop:event:{id}` has the progress. The text is never logged.
+#[tauri::command]
+pub async fn desktop_type(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    req: TypeReq,
+) -> CmdResult<TypeDone> {
+    use crate::bridge::web::hid;
+    use tauri::Emitter;
+    let c = console(&state, &req.id)?;
+    let secret = req.credential.is_some();
+    let text = zeroize::Zeroizing::new(match (req.text, req.credential) {
+        (Some(t), None) => t,
+        (None, Some(name)) => match state.vault.get(&name).map_err(err)? {
+            Some(mut s) if s.kind == SecretKind::Password => std::mem::take(&mut s.value),
+            Some(_) => return Err(format!("credential {name:?} is a key, not a password")),
+            None => return Err(format!("credential {name:?} is not in the vault")),
+        },
+        _ => return Err("a text or a credential is required".into()),
+    });
+    let layout = hid::Layout::parse(req.layout.as_deref()).map_err(err)?;
+    let plan = hid::plan(&text, layout);
+    if !plan.unsupported.is_empty() {
+        return Err(if secret {
+            "the password has characters this keyboard layout has no key for".into()
+        } else {
+            let list: Vec<String> = plan.unsupported.iter().map(char::to_string).collect();
+            format!(
+                "this keyboard layout has no key for: {} (nothing was typed)",
+                list.join(" ")
+            )
+        });
+    }
+    let total = plan.taps.len();
+    if total > MAX_TYPED {
+        return Err(format!(
+            "the text is too long: {total} keys, at most {MAX_TYPED}"
+        ));
+    }
+    let gap =
+        std::time::Duration::from_millis(req.delay_ms.unwrap_or(15).min(MAX_KEY_DELAY_MS).into());
+    let event = format!("desktop:event:{}", req.id);
+    let last = std::sync::Mutex::new(None::<std::time::Instant>);
+    let _ = app.emit(
+        &event,
+        serde_json::json!({ "kind": "typing", "sent": 0, "total": total }),
+    );
+    let progress = |sent: usize| {
+        // A few times a second is enough to look at.
+        let mut last = last.lock().unwrap();
+        if sent == total || last.is_none_or(|t| t.elapsed().as_millis() >= 150) {
+            *last = Some(std::time::Instant::now());
+            let p = serde_json::json!({ "kind": "typing", "sent": sent, "total": total });
+            let _ = app.emit(&event, p);
+        }
+    };
+    let r = c.type_taps(&plan.taps, gap, progress).await;
+    let _ = app.emit(
+        &event,
+        serde_json::json!({ "kind": "typing", "sent": null, "total": total }),
+    );
+    crate::session::wake_ui();
+    let r = r.map_err(|e| format!("{e:#}"))?;
+    tracing::info!(session = %req.id, keys = r.sent, cancelled = r.cancelled, "text sent to the console");
+    Ok(TypeDone {
+        sent: r.sent,
+        total,
+        cancelled: r.cancelled,
+    })
+}
+
+/// Cancel a text being typed, and let go of every key.
+#[tauri::command]
+pub async fn desktop_type_stop(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    if let Some(c) = state.consoles.get(&id) {
+        c.stop_keys().await;
+    }
+    Ok(())
+}
+
+/// Press one key or combo (`desktop::parse_combo` names) in an iLO console.
+#[tauri::command]
+pub async fn desktop_press(
+    state: State<'_, AppState>,
+    id: String,
+    keys: Vec<String>,
+    layout: Option<String>,
+) -> CmdResult<()> {
+    use crate::bridge::web::hid;
+    let layout = hid::Layout::parse(layout.as_deref()).map_err(err)?;
+    let tap = hid::combo(&keys, layout).map_err(err)?;
+    console(&state, &id)?.press(tap).await.map_err(err)
+}
+
+/// The pointer in an iLO console: a position in a `width`×`height` picture, the buttons
+/// that are down (1 left, 2 right, 4 middle) and wheel steps.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn desktop_mouse(
+    state: State<'_, AppState>,
+    id: String,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    buttons: u8,
+    wheel: i8,
+) -> CmdResult<()> {
+    let m = crate::bridge::web::Mouse {
+        x,
+        y,
+        width,
+        height,
+        buttons: buttons & 7,
+        wheel,
+    };
+    console(&state, &id)?.mouse(&m).await.map_err(err)
+}
+
 /// The tab's answer to a `desktop:cert:{id}` prompt.
 #[tauri::command]
 pub async fn desktop_cert_answer(
@@ -2397,6 +2924,53 @@ pub async fn desktop_revoke(
     let had = state.mcp.desktop.revoke(&id);
     crate::mcp::desktop::announce_grant(&app, &id, None, false);
     Ok(had)
+}
+
+/// A desktop tab says how it is (`desktop/tabs.rs`). Not async: the reports stay in order.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)] // a Tauri command: each argument is an IPC field
+pub fn desktop_tab_state(
+    state: State<'_, AppState>,
+    id: String,
+    kind: String,
+    node_id: Option<String>,
+    status: String,
+    retrying: bool,
+    code: Option<String>,
+    off: bool,
+) -> CmdResult<()> {
+    let s = crate::desktop::tabs::State::parse(&status, retrying)
+        .ok_or_else(|| format!("not a tab state: {status:?}"))?;
+    state.mcp.tabs.report(&id, node_id, s, code, off);
+    state.mcp.tabs.set_kind(&id, &kind);
+    Ok(())
+}
+
+/// The user disconnected a desktop tab that stays open: ends an agent's control, and for
+/// an iLO lets go of all keys, stops a text being typed and logs out. The tab drops its
+/// own RDP/VNC client. Returns why the iLO session may still be open, if so.
+/// `agent` = close_connection asked for it.
+#[tauri::command]
+pub async fn desktop_disconnect(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    agent: Option<bool>,
+) -> CmdResult<Option<String>> {
+    use crate::desktop::tabs::By;
+    let by = match agent {
+        Some(true) => By::Agent,
+        _ => By::User,
+    };
+    state.mcp.tabs.disconnected(&id, by);
+    if state.mcp.claims.forget(&id) {
+        crate::mcp::claims_changed(&app, &state.mcp);
+    }
+    state.mcp.desktop.revoke(&id);
+    crate::mcp::desktop::announce_grant(&app, &id, None, false);
+    let ended = state.consoles.close(&id).await;
+    tracing::info!(session = %id, ?by, "desktop tab disconnected");
+    Ok(ended.err().map(|e| format!("{e:#}")))
 }
 
 // ── RDP clipboard files (desktop::files) ─────────────────────────────────────

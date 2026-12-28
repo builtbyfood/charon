@@ -18,7 +18,9 @@
 //!   (`CertCheck`, the TOFU prompt), hands the X.224 reply and the certificate chain back
 //!   (the client needs the server's public key for CredSSP), then relays plaintext ⇄ TLS.
 //!
-//! No Tauri types here (see CLAUDE.md: unit tests construct this module).
+//! The iLO console tabs don't use this listener: each has its own (`bridge/web.rs`).
+//!
+//! No Tauri types here (unit tests construct this module).
 
 use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
@@ -47,21 +49,52 @@ pub trait Dial: Send + Sync {
 }
 
 /// Direct TCP.
+#[derive(Default)]
 pub struct TcpDial {
     pub host: String,
     pub port: u16,
+    /// Connect from this local address (a machine with several networks); None = the
+    /// system chooses.
+    pub source: Option<std::net::IpAddr>,
+}
+
+impl TcpDial {
+    async fn connect(&self) -> std::io::Result<TcpStream> {
+        let Some(source) = self.source else {
+            return TcpStream::connect((self.host.as_str(), self.port)).await;
+        };
+        let mut last = None;
+        for addr in tokio::net::lookup_host((self.host.as_str(), self.port)).await? {
+            if addr.is_ipv4() != source.is_ipv4() {
+                continue;
+            }
+            let sock = if addr.is_ipv4() {
+                tokio::net::TcpSocket::new_v4()?
+            } else {
+                tokio::net::TcpSocket::new_v6()?
+            };
+            sock.bind((source, 0).into())?;
+            match sock.connect(addr).await {
+                Ok(s) => return Ok(s),
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(last.unwrap_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::AddrNotAvailable,
+                format!("no address of the host can be reached from {source}"),
+            )
+        }))
+    }
 }
 
 #[async_trait]
 impl Dial for TcpDial {
     async fn dial(&self) -> Result<(BoxStream, String)> {
-        let s = tokio::time::timeout(
-            STEP_TIMEOUT,
-            TcpStream::connect((self.host.as_str(), self.port)),
-        )
-        .await
-        .map_err(|_| anyhow!("{}:{} did not answer", self.host, self.port))?
-        .with_context(|| format!("connect {}:{}", self.host, self.port))?;
+        let s = tokio::time::timeout(STEP_TIMEOUT, self.connect())
+            .await
+            .map_err(|_| anyhow!("{}:{} did not answer", self.host, self.port))?
+            .with_context(|| format!("connect {}:{}", self.host, self.port))?;
         s.set_nodelay(true).ok();
         let addr = s
             .peer_addr()
@@ -691,6 +724,7 @@ pub fn cert_fingerprint(der: &[u8]) -> String {
 
 pub mod rdpdr;
 pub mod vnc;
+pub mod web;
 
 #[cfg(test)]
 mod tests;

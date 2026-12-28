@@ -73,6 +73,8 @@ export class InjectionSwallower {
     this.held = []; this.injected = injected; this.result = undefined;
   }
   get swallowing(): boolean { return this.active; }
+  /** The session is gone: what was held goes with it. */
+  cancel(): void { this.active = false; this.held = []; }
 
   /** Bytes to display; empty while swallowing. */
   filter(b: Uint8Array, now = Date.now()): Uint8Array {

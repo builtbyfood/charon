@@ -13,6 +13,8 @@
     agentId?: string;
     /** SSH: quick-connect -L/-R/-D forwards (restarted with each reconnect, like the node's auto ones). */
     forwards?: import("./api").Forward[];
+    /** The user disconnected it: the tab stays, and only Reconnect connects it again. */
+    off?: boolean;
   }
   /** A terminal moving to another window: its session (kept open), its screen
    *  serialised at its current size, and the state that is not on screen. */
@@ -43,7 +45,7 @@
   import { SearchAddon } from "@xterm/addon-search";
   import { SerializeAddon } from "@xterm/addon-serialize";
   import {
-    openSsh, openLocal, openSerial, sessionWrite, sessionSetShell, sessionSetCwd, sessionResize, sessionClose, attachSession,
+    openSsh, openLocal, openSerial, sessionWrite, sessionSetShell, sessionSetCwd, sessionResize, sessionClose, sessionDisconnect, attachSession,
     sessionHold, sessionRelease, isOpenError, vaultSet, linkCredential, notifyChanged, onHostKeyPrompt, sshHostKeyAnswer, hostkeyForget, sshKeygenRemove,
     type HostKeyPrompt, type HostKeyChanged,
   } from "./api";
@@ -61,6 +63,11 @@
   import ForwardsChip from "./ForwardsChip.svelte";
   import McpBar from "./McpBar.svelte";
   import McpChip from "./McpChip.svelte";
+  import ClaimsChip from "./ClaimsChip.svelte";
+  import { claimOf } from "./claims.svelte";
+  import { inputAction, isHeld, pasteRefused } from "./claims";
+  import { isTerminalReport } from "./broadcast";
+  import { mcpClaimRelease, agentTerminalTab } from "./api";
   import { cmdContext, currentCommand } from "./cmdline";
   import { tldrPage, preloadTldr } from "./tldr";
   import { flagsFromHelp, flagsFromTldr, mergeFlags, matchFlags, runFlagAccept, PickerGate, type Flag } from "./flags";
@@ -71,9 +78,10 @@
   import { clampPane, PANE_DEFAULT, type ColLayout } from "./filecols";
   import { dangerousCommand, fansOut, tailLine, typedLine } from "./broadcast";
   import { AltScreen, HiddenOutput, asText } from "./termquery";
+  import { offText } from "./termoff";
   import { userInputTracker, type UserInputTracker } from "./xtermorigin";
 
-  let { open, adopt, color, font, prefs, active = true, os, osUser, onfontsize, ontimestamps, onclosed, onabort, oncwd, onopenfile, onfiles, onfileslayout, oncommand, broadcast = null, onfan, onsession, onalt, onpref }: {
+  let { open, adopt, color, font, prefs, active = true, os, osUser, onfontsize, ontimestamps, onclosed, onabort, oncwd, onopenfile, onfiles, onfileslayout, oncommand, broadcast = null, onfan, onsession, onalt, onpref, onoff, onretype }: {
     open: OpenTarget;
     /** Arrived from another window: restore this instead of connecting. */
     adopt?: TabSnapshot;
@@ -119,8 +127,14 @@
     onsession?: (id: string | null) => void;
     /** A full-screen program (alternate screen: vim, nano, less, htop) opened or closed here, shown or not. */
     onalt?: (on: boolean) => void;
+    /** Disconnected by the user, or connecting again (the owner keeps it with the tab). */
+    onoff?: (off: boolean) => void;
+    /** Reconnect was pressed, but the saved connection is of another type now. */
+    onretype?: () => void;
   } = $props();
 
+  // Disconnected by the user (`disconnect`): nothing but Reconnect starts a session.
+  let off = $state(untrack(() => !!open.off));
   let el: HTMLDivElement;
   let term: Terminal;
   let fit: FitAddon;
@@ -330,7 +344,7 @@
   let origin: UserInputTracker | null = null;
   // The session ended: whatever full-screen program it ran is gone with it.
   $effect(() => { if (status === "closed") untrack(() => { if (altScreen.on) { altScreen.reset(); onalt?.(false); } }); });
-  const fanSource = $derived(broadcast?.role === "source");
+  const fanSource = $derived(!off && broadcast?.role === "source");
   function fanData(d: string) { if (fanSource) onfan?.({ kind: "data", data: d }); }
 
   // Flag picker (P5): a popup of a command's options as the user types `<cmd> -…`.
@@ -346,7 +360,26 @@
 
   let sessionId = $state<string | null>(null);
   $effect(() => { const id = sessionId; untrack(() => onsession?.(id)); });
-  let status = $state<"connecting" | "auth" | "hostkey" | "up" | "closed">("connecting");
+  // Session claims (mcp/claims.rs): an MCP client holds this tab, or runs a command
+  // in it right now. The user's keys are held back (agents.claimed_input), pastes
+  // refused; the bar offers Take over (the agent's next call then fails) or Watch only.
+  const claim = $derived(claimOf(sessionId));
+  let watchOnly = $state(false);
+  let claimNote = $state<"" | "keys" | "warn" | "paste" | "seen">("");   // "seen": the warn bar was dismissed
+  $effect(() => { if (!claim) untrack(() => { watchOnly = false; claimNote = ""; }); });
+  function takeOver() {
+    claimNote = ""; watchOnly = false;
+    if (sessionId) mcpClaimRelease(sessionId).catch(() => {});
+    term?.focus();
+  }
+  // A Claude Code session's terminal tab: its hooks claim this session while it runs.
+  $effect(() => { const id = sessionId, agent = open.agentId; if (id && agent) untrack(() => agentTerminalTab(agent, id).catch(() => {})); });
+  let status = $state<"connecting" | "auth" | "hostkey" | "up" | "closed">(untrack(() => (open.off ? "closed" : "connecting")));
+  // One per connect; a Disconnect, Reconnect or closed tab makes the ones before it stale.
+  let turn = 0;
+  let destroyed = false;
+  let pendingId: string | null = null;   // the session being connected
+  let ending: Promise<void> = Promise.resolve();   // the session being ended
   // Host key prompt: payload carries the session id to answer with.
   let hostkey = $state<HostKeyPrompt | null>(null);
   let hkAnswered = $state<"accept" | "reject" | null>(null);
@@ -355,7 +388,8 @@
   let changed = $state<HostKeyChanged | null>(null);
   let lastPw: string | undefined; // password of the attempt in flight, for "replace key" retries
   let error = $state("");
-  const unlisteners: Array<() => void> = [];
+  let unlisteners: Array<() => void> = [];
+  function unlisten() { unlisteners.forEach((u) => u()); unlisteners = []; }
 
   // Inline credential form, shown only when nothing in the vault matches.
   let password = $state("");
@@ -535,6 +569,14 @@
     if (!origin) console.warn("[charon] broadcast: xterm has no onUserInput; replies are filtered by shape only");
     term.onData((d) => {
       const user = origin?.take();
+      if (off) return; // nothing to send it to, and nothing is kept for later
+      // The user's input on a claimed tab (replies to the program always go through).
+      if (claim && (user ?? !isTerminalReport(d))) {
+        const act = inputAction(prefs.claimedInput, claim, watchOnly);
+        if (act === "prompt") { claimNote = "keys"; return; }
+        if (act === "drop") return;
+        if (act === "warn" && claimNote === "") claimNote = "warn";
+      }
       pickerGate.input(d);
       if (sessionId) sessionWrite(sessionId, d);
       if (fansOut(d, false, user)) { noteEnter(d); typedBuf = typedLine(typedBuf, d); }
@@ -549,6 +591,7 @@
     perfTimer = setInterval(logPerf, 5000);
 
     if (adopt) await restore(adopt);
+    else if (off) term.write(offText(false));
     else await connect();
   });
 
@@ -563,6 +606,7 @@
       await Promise.race([seen, new Promise((r) => setTimeout(r, 2000))]);
       holdSeen = null;
     }
+    await ending; // a Disconnect just pressed: its last lines go along
     flushHidden();
     await new Promise<void>((r) => term.write("", r));
     handedOff = true;
@@ -618,32 +662,85 @@
     focusShown();
   }
 
-  /** Connect using the node's vault credential (or `pw` typed inline). */
+  export function isOff(): boolean { return off; }
+
+  /** End the connection (or the attempt) and keep the tab with its scrollback. */
+  export async function disconnect() {
+    if (off || handedOff) return;
+    turn++;
+    off = true; onoff?.(true);
+    // A password that has not worked yet is not tried again by Reconnect.
+    if (status !== "up" && status !== "closed") lastPw = undefined;
+    const id = sessionId ?? pendingId;
+    sessionId = null; pendingId = null;
+    forgetInput();
+    integrationEnabled = false; reason = ""; cwd = undefined; osc133 = false; markCount = 0; shell = undefined;
+    hostkey = null; changed = null; error = ""; authError = ""; password = "";
+    status = "closed";
+    ending = end(id, sessionDisconnect).then(() => {
+      if (destroyed || !term) return;
+      flushHidden(); // the last output goes above the line that says it ended
+      term.write("", () => term.write(offText(term.buffer.active.type === "alternate")));
+    });
+    onclosed("Disconnected");
+    await ending;
+  }
+  /** What waited to be sent, or to be asked about first, is dropped: it was meant for
+   *  the session that ended, not for the next one. */
+  function forgetInput() {
+    pendingPaste = []; pasteGuard = null; bcGuard = null; typedBuf = "";
+    sudoPrompt = null; sudoHasPw = null; sudoArmed = false; hiddenTail = "";
+    clearTimeout(sudoAutoTimer); clearTimeout(injectTimer); clearInterval(swallowTimer);
+    swallower.cancel(); injectPending = false;
+    closeFlagPicker();
+  }
+  /** End session `id`. Its output counts until it is gone; then nobody listens to it. */
+  async function end(id: string | null, how: (id: string) => Promise<void>) {
+    const listening = unlisteners; unlisteners = [];
+    if (id) await how(id).catch((e) => console.warn("[charon] session: close failed", e));
+    listening.forEach((u) => u());
+  }
+
   /** Re-open the session reusing the same node/host and credentials. */
   export async function reconnect() {
-    if (sessionId) sessionClose(sessionId);
-    sessionId = null;
+    if (handedOff) return;
+    const t = ++turn;
+    if (off) { off = false; onoff?.(false); }
+    const id = sessionId ?? pendingId;
+    sessionId = null; pendingId = null;
+    status = "connecting";
+    forgetInput();
+    hostkey = null; changed = null;
     error = ""; reason = ""; cwd = undefined;
     osc133 = false; markCount = 0; shell = undefined;
     injectDone = false; injectDeadline = 0; reinjects = 0; lastReported = null;
-    sudoPrompt = null; sudoHasPw = null; clearTimeout(sudoAutoTimer);
+    // The old one first: a serial port can't be opened twice.
+    const before = ending;
+    ending = before.then(() => end(id, sessionClose));
+    await ending;
+    if (t !== turn) return;
     term.write("\r\n\x1b[2m[reconnecting…]\x1b[0m\r\n" + HIDE_CURSOR);
-    await connect(lastPw);
+    await connect(lastPw, true);
   }
 
-  async function connect(pw?: string) {
+  /** Connect using the node's vault credential (or `pw` typed inline). `pressed`: Reconnect. */
+  async function connect(pw?: string, pressed = false) {
+    const t = ++turn;
     status = "connecting";
     changed = null;
     lastPw = pw;
     // Pick the id up front so the host key prompt can be routed to this tab.
     const id = crypto.randomUUID();
+    pendingId = id;
     hkAnswered = null; hkError = "";
     const unHostkey = await onHostKeyPrompt(id, (p) => {
+      if (t !== turn) return;
       console.info("[charon] host key prompt", p);
       hostkey = p; status = "hostkey";
     });
     console.info("[charon] connecting", { id, host: open.host, nodeId: open.nodeId, withPassword: pw !== undefined });
     const sent = { cols: term.cols, rows: term.rows };
+    if (t !== turn) { unHostkey(); return; }
     try {
       const info = open.kind === "local"
         ? await openLocal({ id, node_id: open.nodeId, admin: open.admin, cwd: open.cwd, shell: open.shell, cols: term.cols, rows: term.rows })
@@ -654,6 +751,8 @@
             password: pw, cols: term.cols, rows: term.rows, remote_shell: shellOverride,
             forwards: open.forwards,
           });
+      if (t !== turn) { sessionClose(info.id).catch(() => {}); return; } // nobody waits for it any more
+      pendingId = null;
       sessionId = info.id;
       remoteSize = sent; resizedAt = Date.now();
       // A resize while the connect was pending (auth prompt, layout settling) had no session to go to.
@@ -667,6 +766,7 @@
       if (info.shell_integration) injectDeadline = Date.now() + 8000;
       else { reason = "off in settings"; console.info("[charon] 133: detected=none injected=false reason=disabled by node/folder setting"); }
       await listenSession(info.id);
+      if (t !== turn) return;
       if (open.run && !ranOnce) typeRun(info.id, open.run);
       term.focus();
       if (pw && saveAs.trim()) await saveTypedPassword(pw, saveAs.trim(), loginAs);
@@ -674,6 +774,8 @@
     } catch (e) {
       const oe = isOpenError(e) ? e : { kind: "error" as const, message: String(e) };
       console.info("[charon] connect failed", { id, ...oe });
+      if (t !== turn) return;
+      pendingId = null;
       if (hkAnswered === "reject") { onabort(); return; }
       if (oe.kind === "need_credential" || (pw !== undefined && /authentication rejected/.test(oe.message))) {
         // Ask (again) inline. First time: no message; retry: say why.
@@ -687,16 +789,19 @@
       }
       status = "closed"; error = oe.message;
       term.write(`\r\n\x1b[31m${error}\x1b[0m\r\n`);
+      if (oe.kind === "type_changed" && pressed) { onretype?.(); return; }
       if (oe.kind === "hostkey_changed" && oe.hostkey) changed = oe.hostkey;
     } finally {
       unHostkey();
-      hostkey = null;
+      if (t === turn) hostkey = null;
     }
   }
 
   /** Output, close and MCP scrollback requests for session `id`. */
   async function listenSession(id: string) {
-    unlisteners.push(await attachSession(id, { closed: (r) => { status = "closed"; sudoPrompt = null; clearTimeout(sudoAutoTimer); term.write(`
+    const t = turn;
+    const keep = (u: () => void) => { if (t === turn) unlisteners.push(u); else u(); };
+    keep(await attachSession(id, { closed: (r) => { if (sessionId !== id) return; status = "closed"; sudoPrompt = null; clearTimeout(sudoAutoTimer); term.write(`
 [2m[${r}][0m
 ${HIDE_CURSOR}`); onclosed(r); }, data: (raw, m) => {
       if (diag.trace) console.info(`[charon] out: recv session=${id} seq=${m.seq} bytes=${raw.length} lag=${(epochMs() - m.t).toFixed(1)}ms active=${active}`);
@@ -708,7 +813,7 @@ ${HIDE_CURSOR}`); onclosed(r); }, data: (raw, m) => {
       if (b.length) show(id, b, m);
     } }));
     // MCP read_scrollback: only the Terminal that owns this session answers.
-    unlisteners.push(await onMcpScrollback((p) => {
+    keep(await onMcpScrollback((p) => {
       if (p.session !== sessionId || handedOff) return;
       flushHidden(); // materialise any output buffered while this tab was hidden
       if (p.last_n_lines) {
@@ -757,7 +862,7 @@ ${HIDE_CURSOR}`); onclosed(r); }, data: (raw, m) => {
   async function saveTypedPassword(pw: string, name: string, user?: string) {
     try {
       await vaultSet(name, { kind: "password", value: pw });
-      if (open.nodeId) { await linkCredential(open.nodeId, name, user); notifyChanged("connections"); }
+      if (open.nodeId) { await linkCredential(open.nodeId, open.kind, name, user); notifyChanged("connections"); }
       notifyChanged("vault");
     } catch (e) {
       term.write(`\r\n\x1b[33mcould not save credential: ${String(e)}\x1b[0m\r\n`);
@@ -775,6 +880,7 @@ ${HIDE_CURSOR}`); onclosed(r); }, data: (raw, m) => {
   // Follow Settings → Appearance → Theme live.
   const unwatchTheme = watchTheme((t) => { if (term) term.options.theme = termTheme(t, color); });
   onDestroy(() => {
+    turn++; destroyed = true;
     if (altScreen.on) onalt?.(false);
     unwatchTheme();
     clearTimeout(injectTimer);
@@ -782,7 +888,7 @@ ${HIDE_CURSOR}`); onclosed(r); }, data: (raw, m) => {
     clearTimeout(flagEvalTimer);
     clearTimeout(selTimer);
     clearInterval(perfTimer);
-    unlisteners.forEach((u) => u());
+    unlisten();
     if (sessionId && !handedOff) sessionClose(sessionId);
     tracker?.destroy();
     term?.dispose();
@@ -1239,6 +1345,7 @@ ${HIDE_CURSOR}`); onclosed(r); }, data: (raw, m) => {
   /** Every paste route (Ctrl+Shift+V, menu, middle click, native paste event) ends here. */
   function pasteToSession(text: string, route: string) {
     if (!text || !sessionId) return;
+    if (pasteRefused(claim)) { claimNote = "paste"; console.info(`[charon] claims: paste refused (${claim?.client} holds the session)`); return; }
     // The flag picker must never react to pasted text: close it now and keep it
     // shut until the next prompt (else a trailing `--all` pops it and eats Enter).
     pickerGate.pasteBegin();
@@ -1350,7 +1457,12 @@ ${HIDE_CURSOR}`); onclosed(r); }, data: (raw, m) => {
   async function onSudoPrompt(line: string) {
     const user = sudoUserOf(line);
     sudoPrompt = { user };
-    if (sudoHasPw === null && sessionId) sudoHasPw = await sudoHasPassword(sessionId).catch(() => false);
+    const id = sessionId;
+    if (sudoHasPw === null && id) {
+      const has = await sudoHasPassword(id).catch(() => false);
+      if (sessionId !== id) return;
+      sudoHasPw = has;
+    }
     // Auto-send only for the login user's own sudo prompt; a bare `Password:` (su)
     // or another user's prompt shows the button but never auto-sends.
     const eligible = sudoAutoEligible(line, loginUser);
@@ -1531,7 +1643,7 @@ ${HIDE_CURSOR}`); onclosed(r); }, data: (raw, m) => {
 </script>
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
-<div class="wrap" class:bc-source={broadcast?.role === "source"} class:bc-target={broadcast?.role === "target"} style:--session-color={color ?? "var(--accent)"}>
+<div class="wrap" class:bc-source={fanSource} class:bc-target={!off && broadcast?.role === "target"} class:claimed={isHeld(claim)} style:--session-color={color ?? "var(--accent)"}>
   <McpBar session={sessionId} />
   <div class="split" bind:clientWidth={splitW}>
   <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -1616,6 +1728,21 @@ ${HIDE_CURSOR}`); onclosed(r); }, data: (raw, m) => {
       {/if}
     </div>
   {/if}
+  {#if claimNote && claimNote !== "seen" && claim}
+    <div class="pasteguard claimguard" role="alert">
+      <span class="pg-icon">⚙</span>
+      {#if claimNote === "warn"}
+        <span class="pg-msg">{claim.client} is using this session; your keys go to it too.</span>
+        <button type="button" class="primary" onclick={takeOver}>Take over</button>
+        <button type="button" onclick={() => { claimNote = "seen"; term.focus(); }}>Dismiss</button>
+      {:else}
+        <span class="pg-msg">{claim.client} is using this session{claimNote === "paste" ? ": the paste was not sent" : ""}.</span>
+        <span class="pg-hint">Take over: {claim.client}'s next command here fails, and you type normally.</span>
+        <button type="button" class="primary" onclick={takeOver}>Take over</button>
+        <button type="button" onclick={() => { watchOnly = true; claimNote = ""; term.focus(); }} title="Keep watching; what you type is not sent">Watch only</button>
+      {/if}
+    </div>
+  {/if}
   {#if bcGuard}
     <div class="pasteguard bcguard" role="alert">
       <span class="pg-icon">⚠</span>
@@ -1653,14 +1780,21 @@ ${HIDE_CURSOR}`); onclosed(r); }, data: (raw, m) => {
       {#if authError}<span class="err">{authError}</span>{/if}
     </form>
   {/if}
+  {#if off}
+    <div class="offbar" role="status">
+      <span class="off-msg">Disconnected</span>
+      <span class="off-hint">The output above stays. What you type goes nowhere.</span>
+      <button type="button" class="primary" onclick={reconnect}>Reconnect</button>
+    </div>
+  {/if}
   <div class="status" class:up={status === "up"} class:closed={status === "closed"}>
-    {#if broadcast?.role === "source"}
+    {#if broadcast && fanSource}
       <span class="bc-chip" role="status" title="Everything typed or pasted here also goes to the selected tabs (Ctrl+Shift+B to stop)">BROADCAST → {broadcast.count} {broadcast.count === 1 ? "session" : "sessions"}</span>
-    {:else if broadcast?.role === "target"}
+    {:else if !off && broadcast?.role === "target"}
       <span class="bc-chip target" title="This tab receives input broadcast from the active tab">receiving broadcast</span>
     {/if}
-    <span class="dot"></span>{status}{error ? ` — ${error}` : ""}
-    {#if status === "closed"}
+    <span class="dot"></span>{off ? "Disconnected" : status}{error ? ` — ${error}` : ""}
+    {#if status === "closed" && !off}
       <button type="button" class="chip reconnect" onclick={reconnect} title="Reconnect reusing this connection's host and credentials">reconnect</button>
     {/if}
     {#if sudoPrompt && sudoHasPw && status === "up"}
@@ -1679,6 +1813,7 @@ ${HIDE_CURSOR}`); onclosed(r); }, data: (raw, m) => {
       {#key sessionId}<ForwardsChip session={sessionId} />{/key}
     {/if}
     <McpChip session={sessionId} />
+    <ClaimsChip />
     {#if hasFiles && status === "up"}
       <button type="button" class="chip files-btn" class:on={filesOpen} onclick={toggleFiles} title="File pane (Ctrl+Shift+E)">files</button>
     {/if}
@@ -1688,6 +1823,12 @@ ${HIDE_CURSOR}`); onclosed(r); }, data: (raw, m) => {
       <button type="button" class="chip" onclick={onChipClick} title={"Shell integration: detected shell · OSC 133 seen · commands recorded. Click for options." + (reason ? `\n133 off: ${reason}` : "")}>
         {shell ?? "shell?"} · 133 {osc133 ? "on" : `off${reason ? ` (${reason.split(",")[0]})` : ""}`} · {markCount} {markCount === 1 ? "mark" : "marks"}
       </button>
+    {/if}
+    {#if !off}
+    <span class="conns">
+      <button type="button" class="conn" onclick={disconnect} title="End the connection and leave the tab open">Disconnect</button>
+      <button type="button" class="conn" onclick={reconnect} title="Connect again in this tab, below the old output">Reconnect</button>
+    </span>
     {/if}
   </div>
 </div>
@@ -1713,6 +1854,9 @@ ${HIDE_CURSOR}`); onclosed(r); }, data: (raw, m) => {
   .search input { width: 220px; font-family: var(--font-mono); }
   .search button { padding: 2px 7px; }
   /* Prominent, obviously-modal-looking bar so a held paste can't be missed. */
+  /* An MCP client holds this tab: violet border (the activity bar's colour). */
+  .wrap.claimed { border-left-color: var(--mcp); outline: 2px solid var(--mcp); outline-offset: -2px; }
+  .claimguard { border-top-color: var(--mcp); background: color-mix(in srgb, var(--mcp) 14%, transparent); }
   .pasteguard { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 10px; background: color-mix(in srgb, var(--warn) 14%, transparent); border-top: 2px solid var(--warn); font-size: 12px; color: var(--fg); }
   .pasteguard .pg-icon { color: var(--warn); font-size: 14px; }
   .pasteguard .pg-msg { font-weight: 600; }
@@ -1738,8 +1882,15 @@ ${HIDE_CURSOR}`); onclosed(r); }, data: (raw, m) => {
   .hk-btns .err { color: var(--danger); }
   .mono { font-family: var(--font-mono); }
   .primary { border-color: var(--accent); }
-  .status { font-size: 11px; color: var(--fg-dim); padding: 2px 8px; border-top: 1px solid var(--line); display: flex; align-items: center; gap: 6px; }
-  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--fg-dim); }
+  .status { font-size: 11px; color: var(--fg-dim); padding: 2px 8px; border-top: 1px solid var(--line); display: flex; align-items: center; gap: 6px; overflow: hidden; }
+  .offbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 10px; background: var(--bg-raised); border-top: 1px solid var(--line); font-size: 12px; }
+  .off-msg { font-weight: 600; }
+  .off-hint { margin-right: auto; color: var(--fg-dim); }
+  /* Always in reach, also in a narrow split pane: the chips give way. */
+  .conns { position: sticky; right: 0; flex: none; display: flex; gap: 6px; background: var(--bg); }
+  .conn { color: var(--fg); }
+  .status .chip, .bc-chip { white-space: nowrap; }
+  .dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--fg-dim); }
   .files-btn { margin-left: auto; }
   .files-btn.on { border-color: var(--session-color); color: var(--fg); }
   .files-btn + .cwd, .files-btn + .chip { margin-left: 0; }

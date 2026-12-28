@@ -1,6 +1,7 @@
 //! MCP tool definitions and dispatch. Each call resolves a tier, passes the gate
 //! (possibly via an in-app approval), runs, and is logged.
 
+use super::claims::{Caller, Use};
 use super::rpc::{tool_error, tool_text};
 use super::{
     gate, log_call, Decision, McpShared, Tier, ToolKind, APPROVAL_TIMEOUT, BRIDGE_TIMEOUT,
@@ -13,9 +14,9 @@ use tauri::Emitter;
 pub fn tool_specs() -> Value {
     let s = |props: Value, required: Value| json!({ "type": "object", "properties": props, "required": required });
     let mut list = json!([
-        { "name": "list_sessions", "description": "List open sessions (id, title, kind ssh/local/serial, or rdp/vnc for desktop tabs (use the desktop_* tools on those), host, shell, cwd, permission tier, broadcast: source/target/off = its part in the app's broadcast input). A local session's host is this machine's name.",
+        { "name": "list_sessions", "description": "List open sessions (id, title, kind ssh/local/serial, or rdp/vnc/ilo for desktop tabs (use the desktop_* tools on those), host, shell, cwd, permission tier, broadcast: source/target/off = its part in the app's broadcast input, claimed_by: null or {client, label, since (unix ms)} when an MCP client holds it (claim_session / acquire_local)). A local session's host is this machine's name.",
           "inputSchema": s(json!({}), json!([])) },
-        { "name": "list_connections", "description": "List the saved connection tree (folders and hosts), without credentials.",
+        { "name": "list_connections", "description": "List the saved connection tree (folders and hosts), without credentials. kind: folder, ssh, local, serial, rdp, vnc or ilo; open: a tab shows it now (connected or not). open_connection opens an ilo one.",
           "inputSchema": s(json!({}), json!([])) },
         { "name": "get_connection", "description": "Effective settings of a saved node (inherited), with the credential removed.",
           "inputSchema": s(json!({ "node_id": { "type": "string" } }), json!(["node_id"])) },
@@ -33,6 +34,8 @@ pub fn tool_specs() -> Value {
     if let Some(a) = list.as_array_mut() {
         a.extend(super::desktop::specs());
         a.extend(super::forwards::specs());
+        a.extend(super::claimtools::specs());
+        a.extend(super::opentools::specs());
     }
     list
 }
@@ -74,14 +77,19 @@ pub async fn tier_for(state: &AppState, session: Option<&str>) -> Tier {
         return default;
     };
     let node_tier = match &info.node_id {
-        Some(n) => state
-            .store
-            .lock()
-            .await
-            .effective(n)
-            .ok()
-            .and_then(|s| s.mcp_tier)
-            .map(|t| Tier::parse(&t)),
+        Some(n) => {
+            let store = state.store.lock().await;
+            // The connection was given another type while this ran: a tier chosen for
+            // that type says nothing about this one.
+            if matches!(store.retyped(n, &info.kind), Ok(Some(_))) {
+                return Tier::Read;
+            }
+            store
+                .effective(n)
+                .ok()
+                .and_then(|s| s.mcp_tier)
+                .map(|t| Tier::parse(&t))
+        }
         None => None,
     };
     if info.kind == "local" {
@@ -199,10 +207,11 @@ async fn node_mcp_sudo(state: &AppState, session: Option<&str>) -> bool {
     let Some(node) = info.node_id else {
         return false;
     };
-    state
-        .store
-        .lock()
-        .await
+    let store = state.store.lock().await;
+    if matches!(store.retyped(&node, &info.kind), Ok(Some(_))) {
+        return false;
+    }
+    store
         .effective(&node)
         .ok()
         .and_then(|s| s.mcp_sudo)
@@ -226,6 +235,7 @@ pub fn subject(tool: &str, args: &Value) -> Option<String> {
             })
         }
         "get_connection" => s("node_id").map(str::to_string),
+        t if super::opentools::is_open_tool(t) => super::opentools::subject(t, args),
         t if super::desktop::is_desktop_tool(t) => super::desktop::desktop_subject(t, args),
         _ => None,
     }
@@ -249,6 +259,17 @@ pub fn multi_targets(args: &Value) -> Option<Vec<String>> {
     (!out.is_empty()).then_some(out)
 }
 
+/// The session a call names, if the user disconnected it. A run_command with several
+/// targets goes on: each has its own result (`call_multi`).
+fn off_session<'a>(tool: &str, args: &'a Value, off: impl Fn(&str) -> bool) -> Option<&'a str> {
+    if tool == "run_command" && multi_targets(args).is_some() {
+        return None;
+    }
+    args.get("session")
+        .and_then(|v| v.as_str())
+        .filter(|id| off(id))
+}
+
 /// One target of a multi-session run_command: its own tier's gate, where an
 /// "always for this session" answer counts as approval already given.
 pub fn target_decision(tier: Tier, always: bool) -> Decision {
@@ -260,7 +281,43 @@ pub fn target_decision(tier: Tier, always: bool) -> Decision {
 
 /// Run one tool call. Returns the MCP tool result value (never a transport error;
 /// tool failures are surfaced as `isError` content).
-pub async fn call(state: &AppState, mcp: &McpShared, name: &str, args: Value) -> Value {
+pub async fn call(
+    state: &AppState,
+    mcp: &McpShared,
+    caller: &Caller,
+    name: &str,
+    args: Value,
+) -> Value {
+    // Any call on a session its holder claimed renews the claim's TTL.
+    for s in super::call_sessions(&args) {
+        mcp.claims.touch(&s, &caller.id, std::time::Instant::now());
+    }
+    // A session the user disconnected: say so, before any approval is asked for.
+    if let Some(id) = off_session(name, &args, |id| state.sessions.off.has(id)) {
+        let why = crate::useroff::refusal(id);
+        let tier = tier_for(state, Some(id)).await;
+        let subj = subject(name, &args);
+        log_call(
+            state,
+            name,
+            Some(id),
+            tier,
+            "deny",
+            false,
+            None,
+            0,
+            subj.as_deref(),
+            Some(&why),
+        )
+        .await;
+        return tool_error(&why);
+    }
+    if super::claimtools::is_claim_tool(name) {
+        return super::claimtools::call(state, mcp, caller, name, args).await;
+    }
+    if super::opentools::is_open_tool(name) {
+        return super::opentools::call(state, mcp, caller, name, args).await;
+    }
     if super::desktop::is_desktop_tool(name) {
         return super::desktop::call(state, mcp, name, args).await;
     }
@@ -269,7 +326,7 @@ pub async fn call(state: &AppState, mcp: &McpShared, name: &str, args: Value) ->
     }
     if name == "run_command" {
         if let Some(targets) = multi_targets(&args) {
-            return call_multi(state, mcp, &args, targets).await;
+            return call_multi(state, mcp, caller, &args, targets).await;
         }
     }
     let session = args
@@ -360,7 +417,20 @@ pub async fn call(state: &AppState, mcp: &McpShared, name: &str, args: Value) ->
     } else {
         "allow"
     };
-    let result = run(state, mcp, name, &args, session.as_deref(), allow_sudo).await;
+    let result = run(
+        state,
+        mcp,
+        caller,
+        name,
+        &args,
+        session.as_deref(),
+        allow_sudo,
+    )
+    .await;
+    let result = match session.as_deref() {
+        Some(id) => crate::useroff::explain(state.sessions.off.has(id), id, result),
+        None => result,
+    };
     let (ok, exit) = match &result {
         Ok(v) => (
             true,
@@ -393,6 +463,7 @@ pub async fn call(state: &AppState, mcp: &McpShared, name: &str, args: Value) ->
 async fn run(
     state: &AppState,
     mcp: &McpShared,
+    caller: &Caller,
     name: &str,
     args: &Value,
     session: Option<&str>,
@@ -408,16 +479,21 @@ async fn run(
                     "host": info.host, "shell": info.shell, "cwd": info.cwd,
                     "tier": tier.as_str(),
                     "broadcast": state.broadcast.role(&info.id),
+                    "claimed_by": mcp.claims.view(&info.id).filter(|v| !v.auto).map(|v| v.claimed_by()),
                 }));
             }
             Ok(json!(out))
         }
         "list_connections" => {
             let nodes = state.store.lock().await.all().map_err(|e| e.to_string())?;
+            let sessions = state.sessions.list().await;
+            let open = |id: &str| {
+                mcp.tabs.shows(id) || sessions.iter().any(|s| s.node_id.as_deref() == Some(id))
+            };
             let out: Vec<Value> = nodes
                 .iter()
                 .map(|n| json!({ "id": n.id, "parent_id": n.parent_id, "kind": n.kind, "name": n.name,
-                                 "host": n.settings.host, "user": n.settings.user, "tags": n.settings.tags }))
+                                 "host": n.settings.host, "user": n.settings.user, "tags": n.settings.tags, "open": open(&n.id) }))
                 .collect();
             Ok(json!(out))
         }
@@ -443,7 +519,7 @@ async fn run(
         }
         "run_command" => {
             let session = session.ok_or("session (or sessions) is required")?;
-            run_command(state, mcp, session, args, allow_sudo).await
+            run_command(state, mcp, caller, session, args, allow_sudo).await
         }
         "sftp_get" => {
             let session = session.ok_or("session is required")?;
@@ -503,29 +579,80 @@ async fn run(
     }
 }
 
+/// An auto claim (run_command on an unclaimed session) ends with the command,
+/// however it ends.
+struct AutoClaim<'a> {
+    state: &'a AppState,
+    mcp: &'a McpShared,
+    session: &'a str,
+    caller: &'a str,
+}
+
+impl Drop for AutoClaim<'_> {
+    fn drop(&mut self) {
+        if self.mcp.claims.end_auto(self.session, self.caller) {
+            super::claims_changed(self.state.sessions.app(), self.mcp);
+        }
+    }
+}
+
 /// run_command on one session: `{output, exit_code}`.
 async fn run_command(
     state: &AppState,
     mcp: &McpShared,
+    caller: &Caller,
     session: &str,
     args: &Value,
     allow_sudo: bool,
 ) -> Result<Value, String> {
     let command = arg_str(args, "command")?;
+    // The user took this session back from this client: say so, once.
+    if mcp.claims.take_reclaimed(session, &caller.id) {
+        return Err("session reclaimed by user: they took this session back (Take over / Release) and may be typing in it; don't run commands there without asking (acquire_local gives you a shell of your own)".into());
+    }
+    let held = match mcp.claims.check(session, &caller.id) {
+        Use::Other(v) => {
+            return Err(format!(
+                "session is in use by {}{}; pick another session, or use acquire_local for a shell of your own",
+                v.client,
+                v.label.map(|l| format!(" ({l})")).unwrap_or_default()
+            ))
+        }
+        Use::Mine => true,
+        Use::Free => false,
+    };
     // One MCP command per session at a time (never interleave hidden commands).
     let _guard = mcp
         .try_busy(session)
         .ok_or("another MCP command is already running on this session")?;
-    // Don't clobber what the user is typing in that tab.
-    if state
-        .sessions
-        .typed_recently(session, std::time::Duration::from_secs(3))
-        .await
+    // Don't clobber what the user is typing in that tab (a claimed tab is the agent's).
+    if !held
+        && state
+            .sessions
+            .typed_recently(session, std::time::Duration::from_secs(3))
+            .await
     {
         return Err("the user is typing in this session; try again in a moment".into());
     }
+    // Unclaimed: claimed for this command only, so the tab shows who is using it.
+    let _auto = (!held
+        && mcp.claims.begin_auto(
+            session,
+            caller,
+            std::time::Instant::now(),
+            crate::agents::live::now_ms(),
+        ))
+    .then(|| {
+        super::claims_changed(state.sessions.app(), mcp);
+        AutoClaim {
+            state,
+            mcp,
+            session,
+            caller: &caller.id,
+        }
+    });
     if let Some(info) = state.sessions.info(session).await {
-        if info.kind == "rdp" || info.kind == "vnc" {
+        if crate::desktop::is_desktop(&info.kind) {
             return Err(format!(
                 "session {session} is a {} desktop and has no shell: use the desktop_* tools, or run_command on an SSH/local session on the same host",
                 info.kind
@@ -577,6 +704,8 @@ struct Target {
     decision: Decision,
     /// The tier asks for approval (even if "always" already gave it): logged as "approved".
     gated: bool,
+    /// The user disconnected it.
+    off: bool,
 }
 
 /// Merge `extra`'s fields into the object `v`.
@@ -591,7 +720,13 @@ fn with(mut v: Value, extra: Value) -> Value {
 /// that need approval share one dialog listing every target (and what each will
 /// get); the allowed ones run concurrently. One log line per target; the result
 /// lists the targets in the order given.
-async fn call_multi(state: &AppState, mcp: &McpShared, args: &Value, ids: Vec<String>) -> Value {
+async fn call_multi(
+    state: &AppState,
+    mcp: &McpShared,
+    caller: &Caller,
+    args: &Value,
+    ids: Vec<String>,
+) -> Value {
     let command = match arg_str(args, "command") {
         Ok(c) => c.to_string(),
         Err(e) => return tool_error(&e),
@@ -601,7 +736,12 @@ async fn call_multi(state: &AppState, mcp: &McpShared, args: &Value, ids: Vec<St
     let mut listed = Vec::new();
     for id in ids {
         let tier = tier_for(state, Some(&id)).await;
-        let decision = target_decision(tier, mcp.always_allows(&id).await);
+        // One the user disconnected is refused below, and not asked about.
+        let off = state.sessions.off.has(&id);
+        let decision = match target_decision(tier, mcp.always_allows(&id).await) {
+            _ if off => Decision::Deny,
+            d => d,
+        };
         let info = state.sessions.info(&id).await;
         listed.push(json!({
             "session": id,
@@ -612,6 +752,7 @@ async fn call_multi(state: &AppState, mcp: &McpShared, args: &Value, ids: Vec<St
         }));
         targets.push(Target {
             gated: gate(ToolKind::Exec, tier) == Decision::NeedApproval,
+            off,
             id,
             tier,
             decision,
@@ -661,7 +802,11 @@ async fn call_multi(state: &AppState, mcp: &McpShared, args: &Value, ids: Vec<St
         let base = json!({ "session": t.id, "tier": t.tier.as_str() });
         match t.decision {
             Decision::Deny => {
-                let why = format!("permission denied: tier '{}' does not allow run_command", t.tier.as_str());
+                let why = if t.off {
+                    crate::useroff::refusal(&t.id)
+                } else {
+                    format!("permission denied: tier '{}' does not allow run_command", t.tier.as_str())
+                };
                 log_call(state, "run_command", Some(&t.id), t.tier, "deny", false, None, t0.elapsed().as_millis(), subj, Some(&why)).await;
                 return with(base, json!({ "ok": false, "error": why }));
             }
@@ -674,7 +819,8 @@ async fn call_multi(state: &AppState, mcp: &McpShared, args: &Value, ids: Vec<St
         // The dialog's sudo opt-in covers only the targets it asked about.
         let node_sudo = t.tier == Tier::Trusted && node_mcp_sudo(state, Some(&t.id)).await;
         let allow_sudo = sudo_allowed(t.tier, approval_sudo && t.decision == Decision::NeedApproval, node_sudo);
-        let r = run_command(state, mcp, &t.id, args, allow_sudo).await;
+        let r = run_command(state, mcp, caller, &t.id, args, allow_sudo).await;
+        let r = crate::useroff::explain(state.sessions.off.has(&t.id), &t.id, r);
         let decision = if t.gated { "approved" } else { "allow" };
         let exit = r.as_ref().ok().and_then(|v| v.get("exit_code")).and_then(|c| c.as_i64()).map(|c| c as i32);
         log_call(state, "run_command", Some(&t.id), t.tier, decision, r.is_ok(), exit, t0.elapsed().as_millis(), subj, r.as_ref().err().map(String::as_str)).await;
@@ -708,6 +854,26 @@ mod tests {
         let t = multi_targets(&json!({ "session": "b", "sessions": ["c", "b"], "command": "x" }))
             .unwrap();
         assert_eq!(t, ["b", "c"]);
+    }
+
+    #[test]
+    fn a_session_the_user_disconnected_is_refused_for_every_tool() {
+        let off = |id: &str| id == "gone";
+        for tool in [
+            "run_command",
+            "read_scrollback",
+            "sftp_put",
+            "claim_session",
+            "add_forward",
+        ] {
+            let args = json!({ "session": "gone", "command": "x" });
+            assert_eq!(off_session(tool, &args, off), Some("gone"), "{tool}");
+            assert_eq!(off_session(tool, &json!({ "session": "s" }), off), None);
+        }
+        assert_eq!(off_session("list_sessions", &json!({}), off), None);
+        // Several targets: the others still run.
+        let many = json!({ "session": "gone", "sessions": ["s"], "command": "x" });
+        assert_eq!(off_session("run_command", &many, off), None);
     }
 
     #[test]

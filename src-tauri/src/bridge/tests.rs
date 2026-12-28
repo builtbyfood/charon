@@ -58,6 +58,7 @@ fn vnc_route(port: u16, events: EventSink) -> Route {
         dial: Arc::new(TcpDial {
             host: "127.0.0.1".into(),
             port,
+            source: None,
         }),
         cert: None,
         vnc: None,
@@ -254,6 +255,7 @@ fn rdp_route(port: u16, cert: Arc<Verdict>, events: EventSink) -> Route {
         dial: Arc::new(TcpDial {
             host: "127.0.0.1".into(),
             port,
+            source: None,
         }),
         cert: Some(cert),
         vnc: None,
@@ -481,6 +483,7 @@ fn vnc_login_route(port: u16, pw: &str, cert: Option<Arc<Verdict>>, events: Even
         dial: Arc::new(TcpDial {
             host: "127.0.0.1".into(),
             port,
+            source: None,
         }),
         cert: cert.map(|c| c as Arc<dyn CertCheck>),
         vnc: Some(VncAuth {
@@ -602,7 +605,11 @@ async fn real_rdp_server_negotiates_tls_and_hands_back_its_certificate() {
     });
     let route = Route {
         kind: Kind::Rdp,
-        dial: Arc::new(TcpDial { host, port }),
+        dial: Arc::new(TcpDial {
+            host,
+            port,
+            source: None,
+        }),
         cert: Some(cert.clone()),
         vnc: None,
         drives: None,

@@ -1,4 +1,4 @@
-//! Round 6: port forwards on SSH sessions (docs/ROUND6-PORT-FORWARDS.md).
+//! Port forwards on SSH sessions.
 //!
 //! - `-L` local: Charon listens on `bind:port`; each connection becomes a
 //!   `direct-tcpip` channel to `host:host_port`, opened by the server.

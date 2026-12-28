@@ -166,7 +166,7 @@ mkdir -p portable && cp src-tauri/target/release/charon portable/ && touch porta
 tar czf charon-linux-portable.tar.gz portable
 ```
 
-### Verify on Linux (R2-6 checklist)
+### Verify on Linux (checklist)
 - Local PTY: open a **Local** tab → `$SHELL` (bash) with a prompt; 133 injects.
 - SSH: connect a saved host; host-key TOFU prompt; **SFTP pane** (Ctrl+Shift+E)
   lists `~`; download/upload a file.

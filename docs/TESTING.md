@@ -249,8 +249,8 @@ match. Repeat a few times. (CI runs the same with six real vims, 20 times:
 
 This is the feature that needs the most careful testing.
 
-Sidebar → *MCP* → Enable. Charon starts a server on `127.0.0.1` with a token that
-rotates every launch and is stored read-only to your user. *Copy config* gives you
+Sidebar → *MCP* → Enable. Charon starts a server on `127.0.0.1` with a port
+and a token that stay the same until you change them. *Copy stdio config* gives you
 the JSON for Claude Code, Cursor, or any MCP client.
 
 Every host or folder has an **MCP tier**, inherited like everything else:
@@ -308,6 +308,40 @@ hosts to `trusted` while testing.
    `uptime`, *exec-approve · approved by you*, the duration and *exit 0*.
 4. Deny a second one: the bar ends with *✕ denied*, and the log shows *denied by
    you*. In both themes (Settings → Appearance) the bar's text reads clearly.
+
+**Session claims** (0.9.0): an agent marks the tabs it is using. While a client
+holds a tab, its title starts with **⚙ Claude**, the tab stripe and the terminal
+border are violet, and a bar at the top reads *In use by Claude Code · <label> ·
+since 14:02 · Release*. Every tab's status bar shows **⚙ N claimed** (click: the
+list, Release, Release all), and Sidebar → Agents lists them under *In use by
+agents*. Settings → Agents → *Typing into a tab an agent holds*: block (default),
+warn, allow.
+
+1. **Claim.** On an `exec-approve` lab host: ask Claude Code to
+   `claim_session` that tab with a label. The dialog asks *Allow Claude Code to
+   take over <tab>?*; Approve. The title, stripe, border, bar and chip appear;
+   `list_sessions` shows `claimed_by` with the label.
+2. **Keys blocked.** Type in that tab: nothing reaches the shell; a violet inline
+   bar says *Claude Code is using this session* with **Take over** / **Watch
+   only**. Watch only: further keys are dropped silently. Paste (Ctrl+Shift+V):
+   refused, the bar says the paste was not sent.
+3. **Take over.** Press Take over (or Release on the bar): everything violet goes,
+   you type normally. Ask the agent to `run_command` there again: it gets
+   *session reclaimed by user* (once).
+4. **Broadcast.** Claim one of three ticked tabs, broadcast `echo hi`: the claimed
+   tab gets nothing; the tab bar says it was skipped.
+5. **One command.** Without a claim, `run_command uptime`: the bar flashes for the
+   command only, then everything is back to normal.
+6. **acquire_local.** Settings → MCP → Local tab tier: exec-approve. Ask the
+   agent to `acquire_local`: Approve; a new tab *local · Claude* opens, claimed.
+   Ask again after `release_session`: the same tab comes back (no new one). Your
+   own Local tab is never used, even if idle.
+7. **Release on disconnect.** With a tab claimed, quit Claude Code: within a
+   second the claim is gone (the shim's DELETE). With the HTTP transport, the
+   same if the client ends its MCP session; otherwise the 30 min TTL.
+8. **Claude Code's own tab.** Agents → + New → in a terminal: the tab is *local ·
+   Claude* and shows the claim bar (no Release) while the session runs; you can
+   type and paste into it; it ends with the session.
 
 ---
 
@@ -371,12 +405,179 @@ Please try:
     service): the tab says *reconnecting in 1s (1/5)* and comes back by itself.
     Signing out of Windows closes the tab's session without retrying. *Reconnect*
     is in the status bar (also while connecting) and in the tab's right-click
-    menu (terminal tabs too).
+    menu (terminal tabs too). **Disconnect** beside it ends the connection and leaves
+    the tab, which says *Disconnected* and does not come back by itself; **Reconnect** or
+    Enter connects it again.
 12. **Import.** Settings → Import: MobaXterm `.mxtsessions` now brings RDP and VNC
    sessions; *Remote Desktop Manager* reads an `.rdm` export (RDP, VNC, SSH;
     passwords are never imported, domains are).
 
 ---
+
+## 8e. iLO consoles
+
+HPE iLO 5 or newer, with a licence that includes the remote console. New connection →
+**iLO console (HPE)**, host, user, credential. Typing and Send text have worked on real
+iLOs (0.10.0); the rest hasn't been reported on yet.
+
+**Typing by hand (do this first, on an iLO 5 and an iLO 6).** At a shell prompt or in an
+editor on the server:
+
+1. **steady keys** ticked (bottom of the tab): type `secret123` 20 times at your usual
+   speed, one per line. Expect no repeated and no missing characters.
+2. Move the pointer out of the picture while typing, and type while the screen scrolls
+   (`dmesg`, a boot). Same result expected.
+3. Untick **steady keys** and do both again. Write down how often characters repeat.
+4. Ticked again: hold `x` for 3 s. It should start repeating after half a second and stop
+   when you let go. Then Shift+letters, Ctrl+C, arrow keys.
+5. At boot, press (and once, hold) F9. System Utilities should open.
+6. If keys are missing, set *Key hold* to 30 in the connection. If some still repeat,
+   choose **together** beside *steady keys* and type `secret123` 20 times again: nothing
+   should be missing. Go back to **10 ms** if it is.
+
+**Refreshes (0.10.1).** Do this in a shell or an editor:
+
+- Hold a key, press **Reconnect** with the mouse and let go of the key before the picture is
+  back. It must not go on repeating. (Worked on a real iLO with 0.10.1.) If you still hold
+  the key when the picture is back, it types on until you let go: that is normal.
+- Hold a key and unplug the network for 5 s, letting go meanwhile. After the console is back,
+  the key must not go on repeating.
+- When characters repeat or go missing at any time, open **Connection list** at once,
+  press **Copy**, and send it along with the time it happened. It has times only, no keys
+  and no text.
+
+**Disconnect (0.10.2)**
+
+- Press **Disconnect** at the bottom right of the tab. The tab stays and says *Disconnected*,
+  with a **Reconnect** button in the middle. In the iLO's web page, Information → Session
+  List, the session is gone.
+- Wait a minute: it stays disconnected. Press Enter (or **Reconnect**): the console is back.
+- Right-click the tab: **Reconnect** and **Disconnect** are there too.
+- Start a long **Send text** and press **Disconnect** half-way. After **Reconnect** nothing
+  goes on typing and no key repeats.
+- Disconnect one tab, leave another connected, close Charon and open it again: the first
+  comes back *Disconnected*, the other connects. The same tab moved to another window stays
+  disconnected.
+- **Connection list** has a line *Disconnect pressed*.
+
+**MCP port and token (0.11.3)**
+
+- MCP: the panel shows a port. Close Charon and open it again: same port, same token. An agent
+  set up with *Copy HTTP config* or *Copy stdio config* works before and after.
+- *Set port* to another number, or *Choose a free port*: a stdio agent goes on, an HTTP agent
+  needs the config again. *regenerate*: the same.
+- Change the font size, close Charon and open it again: the MCP server is still on.
+- Port in use: close Charon, start another program on its port, e.g.
+  `python -m http.server <port> --bind 127.0.0.1`, open Charon. After a few seconds the sidebar
+  shows **MCP ⚠** and the panel names the port and the program. Stop the program, *Try port …
+  again*.
+- Copy a portable Charon with its `data` folder and run both: the second one warns. *Use a new
+  port* there gives it a port and token of its own.
+
+**Change a connection's type (0.11.4)**
+
+- *Edit* an SSH connection, *Type* → RDP: the port shows 3389, the notes are under the type.
+  Back to SSH: everything is as it was. *Cancel*: nothing changed.
+- Do it with the connection open and *Save*: the shell goes on. **Reconnect** in the tab: it
+  opens as RDP in the same place. Close Charon before the Reconnect instead: the tab comes back
+  as RDP; one that was disconnected still is.
+- Port 2222 stays and is pointed out. A credential that is an SSH key is taken out and is still
+  in the list of credentials.
+- MCP tier *trusted*, then another type: it says the tier is back to the default.
+- A connection that another one uses as *Jump host*: *Save* is off and the other one is named.
+
+**Disconnect on SSH, serial and local tabs (0.11.2)**
+
+- SSH: run something, press **Disconnect** at the bottom right. The output stays and can be
+  scrolled and copied, the tab says *Disconnected*. On the server `who` no longer lists the
+  session; a forward's local port is closed. Type a few letters, press Enter: nothing
+  happens. **Reconnect**: a new prompt below the old output, without those letters.
+- Two tabs to the same host: Disconnect one, the other goes on.
+- Disconnect while it says *connecting*, at the host key question and at the password prompt:
+  it ends there and no login follows.
+- Serial: after Disconnect another program (PuTTY) can open the COM port. Close it there,
+  then **Reconnect**.
+- Local: start `ping -t 127.0.0.1` and Disconnect: `ping.exe` is gone in Task Manager.
+- In `vim` or `less`: Disconnect goes back to the shell's output.
+- Broadcast to three tabs and Disconnect one: it is unticked and gets nothing more.
+- Close Charon with one tab disconnected and open it again: that one comes back
+  *Disconnected*, the others connect. Moved to another window it stays so too.
+- Ask an agent to run a command in the disconnected session: it answers that the user
+  disconnected it. No approval is asked for.
+
+**The console**
+
+7. Open the tab: one certificate prompt the first time, then the picture, with no iLO
+   login page.
+8. The same through a jump host.
+9. A wrong password: the login form with the reason, and no second try by itself (see the
+   iLO's event log: one failure).
+10. Close the tab: the session is gone from iLO → Information → Session List. The same
+    after quitting Charon with the tab open.
+11. Open the console in a browser first, then in Charon: *Someone else is using this
+    console*. Cancel leaves the other one alone; **Take over** ends it.
+
+**Send text (Ctrl+Shift+V)**
+
+12. On the server run `cat > /tmp/t`. Send 200 characters with every symbol on the
+    keyboard and a line break at the end, then press Ctrl+D and run `md5sum /tmp/t`.
+    Compare with the same text on your machine. 10 times.
+13. Cancel half-way: typing stops and no key stays down.
+14. Pick a vault password: dots only, and it types correctly.
+
+**Agent**
+
+15. `desktop_screenshot`, `desktop_type`, `desktop_click` on the tab: the grant dialog, the
+    AGENT CONTROL bar, and the pointer where the agent clicked. `desktop_scroll` by 1:
+    say how far it goes and which way. Revoke while it types: it stops.
+16. `desktop_key ctrl+alt+del` asks every time.
+
+**An agent opens the connection (0.11.0)**
+
+Set the connection's MCP tier to *exec-approve* and close its tab.
+
+- Ask the agent to open it with `open_connection` while you type in another tab. The dialog
+  *An agent wants to open a saved connection* names the agent and the connection. **Approve**:
+  the tab appears behind yours with a violet mark, and your typing goes on where it was.
+- **Without clicking the new tab**, ask for a `desktop_screenshot`. Is it the real screen?
+  If it says *nothing on screen yet*, click the tab once and ask again, and report that.
+- The first `desktop_type` or `desktop_click` asks for control separately.
+- `close_connection`: the tab says *Disconnected by the agent that opened it*, and the session
+  is gone from iLO → Information → Session List. `open_connection` again: the dialog comes
+  again and the same tab connects.
+- Press **Disconnect** yourself, then ask the agent to open it: refused, without a dialog.
+- An iLO whose certificate Charon doesn't know: the tab bar says *answer needed*, the agent
+  says it waits for you. Accept, and it connects.
+- With the console open in a browser: the agent reports `in_use` and can do nothing about it.
+- Tier *read*: refused. Tier *trusted*: opens without a dialog.
+
+**On an iLO 5 or 6 after 0.11.1**
+
+- The status bar names the generation and firmware, there is no *View only*, and typing works
+  as before. *Connection list*: every step *ok*, the sign-out still open.
+
+**First visit to an iLO 7 (0.11.1)**
+
+Before: choose a server where a stray key does no harm (nothing in production, no installer
+or boot menu waiting for a key). Nobody else may be on its console. Use an account with the
+Remote Console privilege.
+
+1. Open the connection. Check the certificate as usual. The status bar should say *iLO 7* and
+   its firmware.
+2. **If it fails**: the tab says why and the list opens. Don't type a password into anything
+   the iLO's own page shows. Go to step 6.
+3. **If there is a picture**: is it the right screen, are the colours right, does it follow
+   changes? *View only* is in the status bar. Press a few letters: nothing may arrive.
+4. Leave it for a minute. Does the picture keep going?
+5. Only if the picture is right, and a wrong key would do no harm: **Allow typing**, confirm.
+   At a login prompt type `abc`, then Backspace. Do exactly these arrive? Then move the mouse.
+   If anything else happens, press *Disconnect*.
+6. **Connection list → Copy**, before closing the tab, and put it in your report (§11). It has no
+   address, name, serial number or typed text.
+7. *Disconnect*. In the iLO's own page, Session List: Charon's session is gone.
+
+The page script can be tried without an iLO, in any browser, on a made-up page:
+`cargo test --lib page_in_a_browser -- --ignored --nocapture` prints an address.
 
 ## 8c. Claude Code sessions (Agents)
 
@@ -450,7 +651,7 @@ can differ from Charon's).
 
 ---
 
-## 8d. Port forwards (Round 6)
+## 8d. Port forwards
 
 On an SSH host: Edit → **Port forwards**. Rows: type (-L / -R / -D), listen
 address (127.0.0.1 unless changed), port, target host:port, *auto*.
@@ -523,6 +724,8 @@ reloads on save. Unknown keys are preserved so a newer build won't eat your edit
   command you started (needs shell integration on), once per command; any other
   password prompt shows the button. A remote can print a fake prompt, so this is
   deliberate.
+- iLO consoles: a key is sent as a short tap, so "hold a key" programs see taps; keyboard
+  layouts for Send text are US and UK; no power buttons or virtual media for agents.
 - Portable mode keeps everything in `./data` on Windows and Linux, the webview's
   cache included. On macOS the webview (WKWebView) keeps its cache under
   `~/Library` regardless; Charon's own data stays in `./data`.

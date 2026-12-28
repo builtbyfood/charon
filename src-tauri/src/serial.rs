@@ -5,7 +5,7 @@ use crate::session::{Session, SessionManager};
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use serialport::{DataBits, Parity, SerialPort, StopBits};
+use serialport::{DataBits, Parity, StopBits};
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -138,14 +138,19 @@ fn natural_key(s: &str) -> (String, u64) {
 }
 
 pub struct SerialSession {
-    writer: Mutex<Box<dyn SerialPort>>,
+    /// `None` once closed: the port is held open by both halves.
+    writer: Mutex<Option<Box<dyn Write + Send>>>,
     stop: Arc<AtomicBool>,
+    reader: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
+
+/// What the port says, or `Err(why)` once when it ends.
+type Report = Box<dyn Fn(Result<&[u8], &str>) + Send>;
 
 impl SerialSession {
     pub fn open(app: AppHandle, id: String, settings: &SerialSettings) -> Result<Arc<Self>> {
         let (port, baud, data_bits, parity, stop_bits) = settings.resolve()?;
-        let mut reader = serialport::new(&port, baud)
+        let reader = serialport::new(&port, baud)
             .data_bits(data_bits)
             .parity(parity)
             .stop_bits(stop_bits)
@@ -153,9 +158,22 @@ impl SerialSession {
             .open()
             .with_context(|| format!("open {port} at {baud}"))?;
         let writer = reader.try_clone().context("clone serial handle")?;
+        let report: Report = Box::new(move |r| match r {
+            Ok(b) => SessionManager::emit_data(&app, &id, b),
+            Err(why) => SessionManager::emit_closed(&app, &id, why),
+        });
+        Self::run(port, Box::new(reader), Box::new(writer), report)
+    }
 
+    /// Pump `reader` (whose reads time out after a moment) until it fails or `close`.
+    fn run(
+        port: String,
+        mut reader: Box<dyn Read + Send>,
+        writer: Box<dyn Write + Send>,
+        report: Report,
+    ) -> Result<Arc<Self>> {
         let stop = Arc::new(AtomicBool::new(false));
-        {
+        let thread = {
             let stop = stop.clone();
             std::thread::Builder::new()
                 .name(format!("serial-{port}"))
@@ -167,7 +185,7 @@ impl SerialSession {
                         }
                         match reader.read(&mut buf) {
                             Ok(0) => {}
-                            Ok(n) => SessionManager::emit_data(&app, &id, &buf[..n]),
+                            Ok(n) => report(Ok(&buf[..n])),
                             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {}
                             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                             Err(e) => {
@@ -176,13 +194,15 @@ impl SerialSession {
                             }
                         }
                     };
-                    SessionManager::emit_closed(&app, &id, reason);
+                    drop(reader); // the port is free before anyone hears of the end
+                    report(Err(reason));
                 })
-                .context("spawn serial reader thread")?;
-        }
+                .context("spawn serial reader thread")?
+        };
         Ok(Arc::new(Self {
-            writer: Mutex::new(writer),
+            writer: Mutex::new(Some(writer)),
             stop,
+            reader: Mutex::new(Some(thread)),
         }))
     }
 }
@@ -191,6 +211,7 @@ impl SerialSession {
 impl Session for SerialSession {
     async fn write(&self, data: &[u8]) -> Result<()> {
         let mut w = self.writer.lock().unwrap();
+        let w = w.as_mut().ok_or_else(|| anyhow!("the port is closed"))?;
         w.write_all(data)?;
         w.flush()?;
         Ok(())
@@ -201,8 +222,14 @@ impl Session for SerialSession {
         Ok(())
     }
 
+    /// Returns once the port is released, so it can be opened again at once.
     async fn close(&self) -> Result<()> {
         self.stop.store(true, Ordering::Relaxed);
+        self.writer.lock().unwrap().take();
+        let thread = self.reader.lock().unwrap().take();
+        if let Some(t) = thread {
+            let _ = tokio::task::spawn_blocking(move || t.join()).await;
+        }
         Ok(())
     }
 }
@@ -262,5 +289,50 @@ mod tests {
     fn list_ports_does_not_fail() {
         // Whatever this box has (possibly nothing), enumeration itself must work.
         list_ports().unwrap();
+    }
+
+    /// Half of a port that is "open" while it exists.
+    struct Half(Arc<std::sync::atomic::AtomicUsize>, Arc<Mutex<Vec<u8>>>);
+    impl Drop for Half {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    impl Read for Half {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            std::thread::sleep(Duration::from_millis(50));
+            Err(std::io::ErrorKind::TimedOut.into())
+        }
+    }
+    impl Write for Half {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.1.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn closing_releases_the_port_before_it_returns() {
+        let open = Arc::new(std::sync::atomic::AtomicUsize::new(2));
+        let sent = Arc::new(Mutex::new(vec![]));
+        let half = || Box::new(Half(open.clone(), sent.clone()));
+        let ended = Arc::new(Mutex::new(vec![]));
+        let e = ended.clone();
+        let report: Report = Box::new(move |r| {
+            if let Err(why) = r {
+                e.lock().unwrap().push(why.to_string());
+            }
+        });
+        let s = SerialSession::run("COM_TEST".into(), half(), half(), report).unwrap();
+        s.write(b"a").await.unwrap();
+        s.close().await.unwrap();
+        assert_eq!(open.load(Ordering::SeqCst), 0, "the port is still held");
+        assert!(s.write(b"b").await.is_err());
+        assert_eq!(*sent.lock().unwrap(), b"a");
+        s.close().await.unwrap(); // again: nothing to do
+        assert_eq!(*ended.lock().unwrap(), ["closed"]);
     }
 }

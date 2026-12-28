@@ -20,6 +20,36 @@ pub enum Kind {
     Local,
     Rdp,
     Vnc,
+    /// An iLO's HTML5 console (Round 8).
+    Ilo,
+}
+
+impl Kind {
+    /// As it is stored, and as a session of it is called (`SessionInfo::kind`).
+    pub fn word(&self) -> &'static str {
+        match self {
+            Self::Folder => "folder",
+            Self::Ssh => "ssh",
+            Self::Serial => "serial",
+            Self::Local => "local",
+            Self::Rdp => "rdp",
+            Self::Vnc => "vnc",
+            Self::Ilo => "ilo",
+        }
+    }
+
+    /// "an RDP desktop"
+    pub fn named(&self) -> &'static str {
+        match self {
+            Self::Folder => "a folder",
+            Self::Ssh => "an SSH host",
+            Self::Serial => "a serial console",
+            Self::Local => "a local terminal",
+            Self::Rdp => "an RDP desktop",
+            Self::Vnc => "a VNC desktop",
+            Self::Ilo => "an iLO console",
+        }
+    }
 }
 
 /// Fields that can be set on a folder or a host. Everything is optional so
@@ -57,7 +87,7 @@ pub struct Settings {
     pub font: Option<String>,
     #[serde(default)]
     pub font_size: Option<u16>,
-    /// RDP/VNC nodes: domain, resize mode, view-only (`desktop.rs`).
+    /// RDP/VNC/iLO nodes: domain, resize mode, view-only (`desktop.rs`).
     #[serde(default)]
     pub desktop: Option<crate::desktop::DesktopSettings>,
     /// SSH port forwards (Round 6, `forwards/`); merged with the folder's by id.
@@ -101,7 +131,7 @@ impl Settings {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Node {
     pub id: String,
     pub parent_id: Option<String>,
@@ -226,6 +256,10 @@ impl Store {
         let mut node = self
             .get(id)?
             .ok_or_else(|| anyhow::anyhow!("no connection {id}"))?;
+        // An SSH tab whose connection was given another type meanwhile.
+        if node.kind != Kind::Ssh {
+            return Ok(());
+        }
         node.settings.remote_shell = shell
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -239,6 +273,12 @@ impl Store {
             .all()?
             .into_iter()
             .find(|n| n.parent_id.as_deref() == parent && n.name == name))
+    }
+
+    /// What a saved connection is now, if a tab or session still runs it as another type
+    /// (`word`). Its settings are for the new type then, not for that tab.
+    pub fn retyped(&self, id: &str, word: &str) -> Result<Option<Kind>> {
+        Ok(self.get(id)?.map(|n| n.kind).filter(|k| k.word() != word))
     }
 
     /// Effective settings: root folder → … → this node.
@@ -375,6 +415,63 @@ mod tests {
             store.effective("c").unwrap().credential.as_deref(),
             Some("new")
         );
+    }
+
+    /// Saving a node under its id with another type: each pair, and back again.
+    #[test]
+    fn a_node_changes_its_type_in_place() {
+        let store = Store::open(&tempfile::tempdir().unwrap().path().join("t.db")).unwrap();
+        let folder = Node {
+            id: "f".into(),
+            kind: Kind::Folder,
+            name: "site".into(),
+            settings: Settings {
+                user: Some("ops".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        store.upsert(&folder).unwrap();
+        let all = ["ssh", "local", "serial", "rdp", "vnc", "ilo"];
+        for from in all {
+            for to in all {
+                let kind = |k: &str| serde_json::from_str::<Kind>(&format!("\"{k}\"")).unwrap();
+                let node = Node {
+                    id: "n".into(),
+                    parent_id: Some("f".into()),
+                    kind: kind(from),
+                    name: "web".into(),
+                    sort: 7,
+                    settings: Settings {
+                        host: Some("h".into()),
+                        color: Some("#fff".into()),
+                        tags: Some(vec!["a".into()]),
+                        ..Default::default()
+                    },
+                };
+                store.upsert(&node).unwrap();
+                let changed = Node {
+                    kind: kind(to),
+                    ..node.clone()
+                };
+                store.upsert(&changed).unwrap();
+                assert_eq!(store.all().unwrap().len(), 2, "{from} to {to}");
+                assert_eq!(store.get("n").unwrap().unwrap(), changed);
+                assert_eq!(
+                    store.effective("n").unwrap().user.as_deref(),
+                    Some("ops"),
+                    "still in its folder"
+                );
+                let now = store.retyped("n", from).unwrap();
+                assert_eq!(now, (from != to).then(|| kind(to)));
+                // The shell menu of an SSH tab that is still open.
+                store.set_remote_shell("n", Some("zsh")).unwrap();
+                let shell = store.get("n").unwrap().unwrap().settings.remote_shell;
+                assert_eq!(shell.is_some(), to == "ssh", "{from} to {to}");
+                store.upsert(&node).unwrap();
+                assert_eq!(store.get("n").unwrap().unwrap(), node);
+            }
+        }
     }
 
     #[test]

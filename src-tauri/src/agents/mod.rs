@@ -1,4 +1,4 @@
-//! Round 5: Claude Code sessions in Charon (docs/ROUND5.md). Built only from
+//! Claude Code sessions in Charon. Built only from
 //! Claude Code's public surfaces: the CLI (headless stream-json, `--resume`,
 //! `--settings`), the transcript files under `~/.claude/projects`, and hooks.
 //!

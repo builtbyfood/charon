@@ -2,15 +2,19 @@
   // Create/edit panel for hosts and folders. Inherited values from the folder
   // chain show as grey placeholders so it is obvious what leaving a field blank means.
   import { onMount } from "svelte";
-  import { serialListPorts, type Node, type Settings, type SecretMeta, type PortInfo } from "./api";
+  import { defaultPort, isDesktopKind } from "./kinds";
+  import { getProfile, serialListPorts, type Node, type Settings, type SecretMeta, type PortInfo } from "./api";
   import { formFromSettings, settingsFromForm } from "./nodeform";
+  import { TYPES, dropped, jumpBlock, switchNotes, switchType, type Memory, type SwitchContext } from "./changetype";
   import { PALETTE } from "./tree";
   import { emptyRow, flag, isLoopback, label as fwdLabel, newId } from "./forwards";
   import FontPicker from "./FontPicker.svelte";
   import { open as pickOpen } from "@tauri-apps/plugin-dialog";
 
-  let { node, inherited, creds, isNew, onsave, oncancel }: {
+  let { node, nodes, inherited, creds, isNew, onsave, oncancel }: {
     node: Node;
+    /** The whole tree: who uses this connection as a jump host. */
+    nodes: Node[];
     inherited: Settings;
     creds: SecretMeta[];
     isNew: boolean;
@@ -28,12 +32,11 @@
   let kind = $state<Node["kind"]>(node.kind);
   const isLocal = $derived(kind === "local");
   const isSerial = $derived(kind === "serial");
-  const isDesktop = $derived(kind === "rdp" || kind === "vnc");
+  const isDesktop = $derived(isDesktopKind(kind));
   /** Fields the panel hides for the current type. */
   const isSsh = $derived(!isFolder && !isLocal && !isSerial && !isDesktop);
-  /** Has a host to reach (SSH, RDP, VNC). */
+  /** Has a host to reach (SSH, RDP, VNC, iLO). */
   const isRemote = $derived(isSsh || isDesktop);
-  const defaultPort = $derived(kind === "rdp" ? 3389 : kind === "vnc" ? 5900 : 22);
   const inhResize = $derived(`inherit: ${inherited.desktop?.resize ?? "dynamic"}`);
 
   // Form state: strings for text inputs, "" = inherit. Mapping lives in nodeform.ts.
@@ -44,13 +47,34 @@
   const BAUDS = [1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600];
   async function refreshPorts() { try { ports = await serialListPorts(); } catch { ports = []; } }
   onMount(() => { if (kind === "serial") refreshPorts(); });
-  $effect(() => { if (kind === "serial" && !ports.length) refreshPorts(); });
   let error = $state("");
 
   const credMissing = $derived(f.credential !== "" && !creds.some((c) => c.name === f.credential));
   const inhCred = $derived(inherited.credential ? `inherit: ${inherited.credential}` : "none");
   const inhShell = $derived(`inherit: ${inherited.shell_integration === false ? "off" : "on"}`);
-  const inhMcp = $derived(`inherit: ${inherited.mcp_tier ?? "read"}`);
+  // The tier a connection has when it sets none: the folder's, else the settings'.
+  // Until those are read, "trusted": then a narrower tier is kept rather than widened.
+  let tiers = $state<{ all: string; local: string } | null>(null);
+  onMount(() => { getProfile().then((p) => (tiers = { all: p.mcp.default_tier || "read", local: p.local?.mcp_tier || "read" })).catch(() => {}); });
+  const defaultTier = (k: Node["kind"]) => inherited.mcp_tier ?? (tiers ? (k === "local" ? tiers.local : tiers.all) : "trusted");
+  const inhMcp = $derived(`inherit: ${tiers || inherited.mcp_tier ? defaultTier(kind) : "read"}`);
+
+  // Changing the type. Every field stays in the form, so switching back brings it back.
+  let memory = $state.raw<Memory>({});
+  const cx: SwitchContext = {
+    get folderPort() { return inherited.port; },
+    secretKind: (name) => creds.find((c) => c.name === name)?.kind,
+    defaultTier,
+  };
+  function setKind(to: Node["kind"]) {
+    memory = switchType(f, kind, to, memory, cx);
+    kind = to;
+    error = "";
+    if (to === "serial" && !ports.length) refreshPorts();
+  }
+  const notes = $derived(switchNotes(node, isNew, f, kind, memory, cx));
+  const gone = $derived(isNew ? [] : dropped(node, f, kind));
+  const blocked = $derived(isNew ? null : jumpBlock(nodes, node, kind));
   const inhDrives = $derived(inherited.desktop?.drives?.length ? inherited.desktop.drives.map((d) => d.name).join(", ") : "none");
 
   // Forwards from the folders (minus those a folder switched off); this node can switch them off too.
@@ -70,6 +94,7 @@
   function submit(e: SubmitEvent) {
     e.preventDefault();
     error = "";
+    if (blocked) return; // the form says why
     const n = name.trim() || (isRemote ? f.host.trim() : isSerial ? f.serialPort.trim() : ""); // hosts default to their address
     if (!n) { error = "name is required"; return; }
     if (isRemote && !f.host.trim() && !inherited.host) { error = "host is required (nothing inherited)"; return; }
@@ -84,18 +109,16 @@
 
 <div class="backdrop" role="presentation" onclick={(e) => { if (e.target === e.currentTarget) oncancel(); }}>
   <form class="dialog" onsubmit={submit}>
-    <h2>{isNew ? "New" : "Edit"} {isFolder ? "folder" : isLocal ? "local terminal" : isSerial ? "serial console" : kind === "rdp" ? "RDP desktop" : kind === "vnc" ? "VNC desktop" : "host"}</h2>
+    <h2>{isNew ? "New" : "Edit"} {isFolder ? "folder" : isLocal ? "local terminal" : isSerial ? "serial console" : kind === "rdp" ? "RDP desktop" : kind === "vnc" ? "VNC desktop" : kind === "ilo" ? "iLO console" : "host"}</h2>
 
-    {#if isNew && !isFolder}
+    {#if !isFolder}
       <label>Type
-        <select bind:value={kind}>
-          <option value="ssh">SSH host</option>
-          <option value="local">Local terminal</option>
-          <option value="serial">Serial console</option>
-          <option value="rdp">RDP desktop (Windows)</option>
-          <option value="vnc">VNC desktop</option>
+        <select value={kind} onchange={(e) => setKind(e.currentTarget.value as Node["kind"])}>
+          {#each TYPES as t (t.kind)}<option value={t.kind}>{t.label}</option>{/each}
         </select>
       </label>
+      {#each notes as n (n)}<p class="note">{n}</p>{/each}
+      {#if blocked}<p class="err">{blocked}</p>{/if}
     {/if}
 
     <label>Name
@@ -140,7 +163,7 @@
       <label>Start directory
         <input bind:value={f.cwd} placeholder="home" spellcheck="false" class="mono" />
       </label>
-    {:else if !isFolder}
+    {:else if isRemote}
       <label>Host
         <input bind:value={f.host} placeholder={inherited.host ?? ""} spellcheck="false" class="mono" />
       </label>
@@ -148,14 +171,40 @@
 
     <div class="two" hidden={!isRemote && !isFolder}>
       <label>User
-        <input bind:value={f.user} placeholder={inherited.user ?? (kind === "vnc" ? "(if the server asks)" : isDesktop ? "e.g. alice (domain below)" : "(current user)")} spellcheck="false" class="mono" />
+        <input bind:value={f.user} placeholder={inherited.user ?? (kind === "vnc" ? "(if the server asks)" : kind === "ilo" ? "iLO user" : isDesktop ? "e.g. alice (domain below)" : "(current user)")} spellcheck="false" class="mono" />
       </label>
       <label>Port
-        <input bind:value={f.port} placeholder={String(inherited.port ?? defaultPort)} inputmode="numeric" class="mono" />
+        <input bind:value={f.port} placeholder={String(inherited.port ?? defaultPort(kind))} inputmode="numeric" class="mono" />
       </label>
     </div>
 
-    {#if isDesktop || isFolder}
+    {#if kind === "ilo"}
+      <div class="two">
+        <label>Steady keys <span class="dim">stops one key press typing many characters</span>
+          <select bind:value={f.steady} class:inh={f.steady === ""}>
+            <option value="">(inherit: {inherited.desktop?.steady_keys === false ? "off" : "on"})</option>
+            <option value="true">on</option>
+            <option value="false">off (as the iLO's page sends them)</option>
+          </select>
+        </label>
+        <label>Key hold <span class="dim">ms; 0 = down and up together</span>
+          <input bind:value={f.keyHold} placeholder={String(inherited.desktop?.key_hold_ms ?? 10)} inputmode="numeric" class="mono" />
+        </label>
+      </div>
+      <div class="two">
+        <label>Send text: layout <span class="dim">as set on the server</span>
+          <select bind:value={f.keyLayout} class:inh={f.keyLayout === ""}>
+            <option value="">(inherit: {(inherited.desktop?.key_layout ?? "us").toUpperCase()})</option>
+            <option value="us">US</option>
+            <option value="uk">UK</option>
+          </select>
+        </label>
+        <label>Send text: delay <span class="dim">ms after each key</span>
+          <input bind:value={f.keyDelay} placeholder={String(inherited.desktop?.key_delay_ms ?? 15)} inputmode="numeric" class="mono" />
+        </label>
+      </div>
+    {/if}
+    {#if (isDesktop && kind !== "ilo") || isFolder}
       <div class="two">
         {#if kind !== "vnc"}
           <label>Domain <span class="dim">RDP (NLA)</span>
@@ -316,10 +365,12 @@
       {/if}
     </div>
 
-    {#if error}<p class="err">{error}</p>{/if}
+    {#if gone.length}<p class="note">Save drops: {gone.join(", ")}.</p>{/if}
+    {#if blocked}<p class="err" role="alert">{blocked}</p>{/if}
+    {#if error}<p class="err" role="alert">{error}</p>{/if}
     <div class="row">
       <button type="button" onclick={oncancel}>Cancel</button>
-      <button type="submit" class="primary">{isNew ? "Create" : "Save"}</button>
+      <button type="submit" class="primary" disabled={!!blocked}>{isNew ? "Create" : "Save"}</button>
     </div>
   </form>
 </div>
@@ -328,6 +379,7 @@
   .backdrop { position: fixed; inset: 0; background: var(--overlay); display: grid; place-content: center; z-index: 10; }
   .dialog { background: var(--bg-raised); border: 1px solid var(--line); border-radius: 6px; padding: 14px 16px; width: min(540px, 94vw); max-height: 90vh; overflow: auto; display: flex; flex-direction: column; gap: 8px; }
   h2 { margin: 0 0 4px; font-size: 15px; font-weight: 600; }
+  .dialog [hidden] { display: none; }
   label, .field { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--fg-dim); }
   label input, label select, label textarea { color: var(--fg); }
   label.check { flex-direction: row; align-items: center; gap: 6px; color: var(--warn); }
@@ -344,6 +396,7 @@
   .sw.sel { border-color: var(--fg); }
   .sw.none { background: var(--bg-sunken); color: var(--fg-dim); box-shadow: inset 0 0 0 3px var(--sw); font-size: 12px; line-height: 1; }
   input[type="color"] { width: 26px; height: 22px; padding: 0; border: 1px solid var(--line); background: none; }
+  .note { color: var(--warn); font-size: 12px; margin: 0; }
   .err { color: var(--danger); margin: 0; }
   .row { display: flex; justify-content: flex-end; gap: 6px; margin-top: 4px; }
   .primary { border-color: var(--accent); }

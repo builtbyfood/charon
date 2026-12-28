@@ -783,6 +783,54 @@ mod tests {
         false
     }
 
+    /// How many `ping` processes run with this count argument.
+    #[cfg(windows)]
+    fn pings(count: &str) -> usize {
+        let q = format!("@(Get-CimInstance Win32_Process -Filter \"Name='PING.EXE'\" | Where-Object CommandLine -match '-n {count}').Count");
+        let out = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &q])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
+    }
+
+    /// Disconnect and closing the tab: `close`, then the session is dropped.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn closing_ends_the_shell_and_what_runs_in_it() {
+        let screen = Arc::new(Mutex::new(Vec::new()));
+        let closed = Arc::new(Mutex::new(None));
+        let count = format!("{}", 100_000 + std::process::id());
+        let p = LocalParams {
+            shell: Some("cmd.exe".into()),
+            args: vec![],
+            cwd: None,
+            cols: 80,
+            rows: 24,
+            sudo_password: None,
+            shell_name: None,
+        };
+        let sess =
+            LocalSession::spawn_with(Screen(screen.clone(), closed.clone()), "close-test", p)
+                .unwrap();
+        sess.write(format!("ping -n {count} 127.0.0.1\r").as_bytes())
+            .await
+            .unwrap();
+        assert!(
+            wait_for(&screen, b"TTL=", 0, 20),
+            "{}",
+            dump(&screen, &closed)
+        );
+        assert_eq!(pings(&count), 1);
+        sess.close().await.unwrap();
+        drop(sess);
+        let gone = (0..10).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            pings(&count) == 0
+        });
+        assert!(gone, "the program outlived its shell");
+    }
+
     /// Be the terminal: answer each cursor-position query that reaches the screen
     /// (PSReadLine on Unix asks at every prompt and waits), through `write` as
     /// xterm's reply would come. Stops when the session is dropped.

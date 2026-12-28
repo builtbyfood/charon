@@ -2,6 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { formFromSettings, settingsFromForm } from "./nodeform.ts";
+import { defaultPort } from "./kinds.ts";
 import type { Settings } from "./api.ts";
 
 /** What the store hands the UI for a folder with nothing set: every key present, every value null. */
@@ -108,6 +109,29 @@ test("desktop size is checked; fixed needs both; VNC view-only round-trips; no d
   assert.ok(blank.ok && blank.settings.desktop === undefined);
   const ssh = settingsFromForm({ ...base, host: "h", domain: "CORP" }, "ssh");
   assert.ok(ssh.ok && ssh.settings.desktop === undefined, "ssh hosts carry no desktop block");
+});
+
+test("iLO consoles: a host and login, no desktop size, domain, drives or shell fields", () => {
+  const f = { ...formFromSettings({}), host: "ilo-web1", user: "admin", credential: "ilo", jump: "bastion", domain: "CORP", resize: "fixed" as const, startup: "ls", font: "Hack" };
+  const r = settingsFromForm(f, "ilo");
+  assert.ok(r.ok);
+  if (!r.ok) return;
+  assert.deepEqual([r.settings.host, r.settings.user, r.settings.credential, r.settings.jump_host], ["ilo-web1", "admin", "ilo", "bastion"]);
+  assert.equal(r.settings.desktop, undefined);
+  assert.equal(r.settings.startup, undefined);
+  assert.equal(r.settings.font, undefined);
+  assert.equal(defaultPort("ilo"), 443);
+
+  const keys = { steady_keys: false, key_hold_ms: 0, key_delay_ms: 40, key_layout: "uk" as const };
+  const g = { ...formFromSettings({ desktop: keys }), host: "x" };
+  for (const kind of ["ilo", "folder"] as const) {
+    const k = settingsFromForm(g, kind);
+    assert.ok(k.ok);
+    for (const [name, v] of Object.entries(keys)) assert.equal((k.settings.desktop as Record<string, unknown>)[name], v, `${kind} ${name}`);
+  }
+  const rdp = settingsFromForm(g, "rdp");
+  assert.ok(rdp.ok && rdp.settings.desktop === undefined, "not on RDP");
+  for (const bad of [{ keyHold: "101" }, { keyDelay: "-1" }, { keyDelay: "fast" }]) assert.equal(settingsFromForm({ ...g, ...bad }, "ilo").ok, false);
 });
 
 test("RDP shared folders: inherit, set, none, checked", () => {

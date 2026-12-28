@@ -80,11 +80,23 @@ Remote files save atomically over SFTP.
      inner tabs for two documents. ~1000px wide. -->
 ![Editor](docs/img/screenshot-editor.png)
 
+**Remote desktops and iLO consoles.** RDP, VNC and HPE iLO 5/6 consoles open in tabs,
+directly or through a jump host. iLO tabs have steady keys (no repeated characters) and
+Send text. iLO 7 starts view-only and is untested.
+
+**Disconnect without closing.** Every connection tab has Disconnect and Reconnect, and a
+tab you disconnect stays that way after a restart.
+
+**Change a connection's type.** Picked SSH instead of RDP? Edit the connection and change
+its type; its name, folder and host stay.
+
 **MCP server for agents.** Enable it and point Claude Code, Cursor or any MCP client at
 Charon. Every host has a tier: `read` (list sessions, read scrollback), `exec-approve`
 (each command pops an Approve/Deny dialog showing it verbatim; 60 s silence = deny),
-or `trusted`. Sudo is a separate explicit grant. The server binds to localhost with a
-per-launch token; the log records decisions, never command text.
+or `trusted`. Sudo is a separate explicit grant. The server binds to localhost and every
+request needs its token. The port and token stay the same across restarts until you change
+them. The log records each call with its command line or file paths, never its output, so
+don't put secrets in commands.
 
 <!-- screenshot: the MCP approval dialog over a terminal, showing "sudo systemctl restart
      nginx" with Approve / Deny and the "allow sudo password" checkbox. ~700px wide. -->
@@ -122,12 +134,12 @@ Portable mode avoids this; installed mode doesn't.
 
 Charon is a preview. It's in daily use on the maintainer's machines against Ubuntu, Fedora
 and RHEL hosts, and it's ready for other people to break. The [tester guide](docs/TESTING.md)
-walks through every feature with the things worth trying on purpose, and §10 says what to
+walks through every feature with the things worth trying on purpose, and §11 says what to
 include in a report so it's diagnosable (Charon logs its decisions to the devtools console
 with a `[charon]` prefix — Ctrl+Shift+I).
 
-Not yet: RDP/VNC in a tab, editor language servers, signed macOS builds, serial has had
-little real-hardware time. See [ROUND3](docs/ROUND3.md) for what's next.
+Not yet: editor language servers and signed macOS builds. Serial has had little
+real-hardware time, and iLO consoles have only been tried on Windows.
 
 ## Building
 

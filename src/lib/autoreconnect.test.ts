@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { DELAYS_MS, nextRetry, retryText, worthRetrying } from "./autoreconnect.ts";
+import { DELAYS_MS, nextRetry, refusalKind, retryText, worthRetrying } from "./autoreconnect.ts";
 
 test("retries back off, then give up", () => {
   assert.deepEqual(nextRetry(0, 100), { attempt: 1, at: 1100 });
@@ -17,4 +17,10 @@ test("only unexpected losses of a live connection retry", () => {
 
 test("countdown text", () => {
   assert.equal(retryText({ attempt: 2, at: 4000 }, 1200), "reconnecting in 3s (2/5)");
+});
+
+test("a refused login asks once and never retries by itself; other refusals stop", () => {
+  for (const k of ["need_credential", "wrong_password"]) assert.equal(refusalKind(k), "ask");
+  for (const k of ["no_licence", "no_privilege", "console_disabled", "too_many_sessions", "in_use"]) assert.equal(refusalKind(k), "stop");
+  assert.equal(refusalKind("error"), "other");
 });

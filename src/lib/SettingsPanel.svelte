@@ -7,7 +7,7 @@
   import type { LinuxRepaint } from "./api";
 
   let { theme, font, fontSize, renderer, trace, restoreTabs, os, linuxRepaint, ontheme, onfont, onrenderer, ontrace, onrestoretabs, onlinuxrepaint, onclose,
-    agentsOn = false, claudePath = "", onagents, copyOnSelect = true, flagPicker = true, onpref }: {
+    agentsOn = false, claudePath = "", onagents, copyOnSelect = true, flagPicker = true, onpref, claimedInput = "block", onclaimedinput }: {
     theme: ThemePref;
     font: string;
     fontSize: number;
@@ -30,6 +30,9 @@
     copyOnSelect?: boolean;
     flagPicker?: boolean;
     onpref?: (key: "copyOnSelect" | "flagPicker", on: boolean) => void;
+    /** agents.claimed_input: typing into a tab an MCP client holds. */
+    claimedInput?: "block" | "warn" | "allow";
+    onclaimedinput?: (v: "block" | "warn" | "allow") => void;
   } = $props();
   // svelte-ignore state_referenced_locally
   let claude = $state(claudePath);
@@ -128,6 +131,14 @@
     <label class="field">
       <span>Claude Code program <span class="dim">empty = <code>claude</code> on PATH</span></span>
       <input class="mono" bind:value={claude} placeholder="claude" spellcheck="false" onchange={() => onagents?.(agentsOn, claude.trim())} />
+    </label>
+    <label class="field">
+      <span>Typing into a tab an agent holds <span class="dim">claim_session / acquire_local; pastes and broadcast are always refused there</span></span>
+      <select value={claimedInput} onchange={(e) => onclaimedinput?.((e.currentTarget as HTMLSelectElement).value as "block" | "warn" | "allow")}>
+        <option value="block">Block: the first key asks Take over / Watch only</option>
+        <option value="warn">Warn: keys go through, with a note</option>
+        <option value="allow">Allow</option>
+      </select>
     </label>
     <div class="foot"><button type="button" onclick={onclose}>Close</button></div>
   </div>

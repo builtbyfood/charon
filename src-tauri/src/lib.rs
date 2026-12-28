@@ -30,6 +30,7 @@ pub mod ssh;
 pub mod tabmove;
 pub mod textfile;
 pub mod transfer;
+pub mod useroff;
 pub mod vault;
 pub mod webkitenv;
 
@@ -55,7 +56,9 @@ pub struct AppState {
     pub broadcast: broadcast::Roles,
     /// RDP/VNC tabs' WebSocket bridge, started on first use (`desktop/open.rs`).
     pub bridge: tokio::sync::OnceCell<Arc<bridge::Bridge>>,
-    /// Accepted RDP / VeNCrypt certificates (`data/known_certs.json`).
+    /// iLO console tabs' proxies and logins (`desktop/consoles.rs`).
+    pub consoles: Arc<desktop::consoles::Consoles>,
+    /// Accepted RDP / VeNCrypt / iLO certificates (`data/known_certs.json`).
     pub certs: Arc<desktop::CertStore>,
     /// Claude Code sessions Charon is running (Round 5, `agents/`).
     pub agents: agents::live::Agents,
@@ -84,12 +87,18 @@ fn main_window(
     Ok(())
 }
 
+/// What `RUST_LOG` may show: at trace, tungstenite writes out whole handshake requests,
+/// session keys included, so it stays at info.
+pub(crate) fn log_filter(f: tracing_subscriber::EnvFilter) -> tracing_subscriber::EnvFilter {
+    f.add_directive("tungstenite=info".parse().expect("a valid directive"))
+}
+
 pub fn run() {
     tracing_subscriber::fmt()
-        .with_env_filter(
+        .with_env_filter(log_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "charon=info".into()),
-        )
+        ))
         .init();
 
     if bisect::active() {
@@ -233,6 +242,7 @@ pub fn run() {
                 mcp: Arc::new(mcp::McpState::default()),
                 tab_stash: tabmove::Stash::default(),
                 bridge: tokio::sync::OnceCell::new(),
+                consoles: Default::default(),
                 certs,
                 agents: Default::default(),
                 forwards: Default::default(),
@@ -248,12 +258,9 @@ pub fn run() {
                 let handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     let state = handle.state::<AppState>();
-                    let (enabled, port) = {
-                        let p = state.profile.read().unwrap();
-                        (p.mcp.enabled, p.mcp.port)
-                    };
+                    let enabled = state.profile.read().unwrap().mcp.enabled;
                     if enabled && !crate::bisect::has("nomcp") {
-                        if let Err(e) = mcp::start(&handle, &state, port).await {
+                        if let Err(e) = mcp::start(&handle, &state, mcp::steady::PATIENCE).await {
                             tracing::warn!("mcp autostart failed: {e:#}");
                         }
                     }
@@ -310,10 +317,16 @@ pub fn run() {
             commands::mcp_status,
             commands::mcp_set_enabled,
             commands::mcp_regen_token,
+            commands::mcp_set_port,
+            commands::mcp_retry_port,
+            commands::mcp_new_token_at_start,
             commands::mcp_answer,
             commands::mcp_config,
             commands::mcp_log,
             commands::mcp_session_tier,
+            commands::mcp_claims,
+            commands::mcp_claim_release,
+            commands::agent_terminal_tab,
             commands::file_read,
             commands::file_write,
             commands::ssh_hostkey_answer,
@@ -323,6 +336,7 @@ pub fn run() {
             commands::session_set_cwd,
             commands::session_resize,
             commands::session_close,
+            commands::session_disconnect,
             commands::session_hold,
             commands::session_release,
             commands::tab_stash,
@@ -343,6 +357,17 @@ pub fn run() {
             commands::desktop_connect,
             commands::desktop_cert_answer,
             commands::desktop_revoke,
+            commands::desktop_disconnect,
+            commands::desktop_tab_state,
+            commands::desktop_take_over,
+            commands::desktop_allow_typing,
+            commands::desktop_sign_out,
+            commands::desktop_steady_keys,
+            commands::desktop_type_check,
+            commands::desktop_type,
+            commands::desktop_type_stop,
+            commands::desktop_press,
+            commands::desktop_mouse,
             commands::desktop_files_list,
             commands::desktop_file_read,
             commands::desktop_save_target,
@@ -374,6 +399,14 @@ pub fn run() {
                 if let Some(s) = app.try_state::<AppState>() {
                     s.open_tabs.quitting();
                     agents::app::stop_all(&s);
+                    if s.mcp.is_running() {
+                        mcp::steady::remove_endpoint(&s.paths.data_dir);
+                    }
+                    // Log out of the iLOs, which have few sessions to spare.
+                    if !s.consoles.is_empty() {
+                        let limit = std::time::Duration::from_secs(3);
+                        tauri::async_runtime::block_on(s.consoles.close_all(limit));
+                    }
                 }
             }
         });

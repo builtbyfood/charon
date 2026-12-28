@@ -6,7 +6,7 @@ use super::{cert_info, CertStore, CertVerdict};
 use crate::bridge::{self, BoxStream, Bridge, CertCheck, Dial, Event, Route, TcpDial};
 use crate::hostkeys::HostKeys;
 use crate::session::SessionManager;
-use crate::ssh::{Hop, Tunnel};
+use crate::ssh::{Hop, Tunnel, TunnelHops};
 use anyhow::{anyhow, bail, Result};
 use async_trait::async_trait;
 use serde_json::json;
@@ -41,7 +41,8 @@ pub async fn bridge(cell: &tokio::sync::OnceCell<Arc<Bridge>>) -> Result<Arc<Bri
 }
 
 /// TCP to the desktop through SSH jump hosts (`ssh::Tunnel`). Hop host keys go
-/// through the usual prompt on `ssh:hostkey:{id}`.
+/// through the usual prompt on `ssh:hostkey:{id}`. Dialled again (an iLO console needs
+/// several connections), it opens another channel over the same SSH connection.
 pub struct TunnelDial {
     pub mgr: SessionManager,
     pub keys: Arc<HostKeys>,
@@ -50,11 +51,23 @@ pub struct TunnelDial {
     pub host: String,
     pub port: u16,
     pub keepalive: Option<Duration>,
+    pub open: tokio::sync::Mutex<Option<TunnelHops>>,
 }
 
 #[async_trait]
 impl Dial for TunnelDial {
     async fn dial(&self) -> Result<(BoxStream, String)> {
+        let addr = report_addr(&self.host, self.port);
+        // Held while connecting, so parallel dials share one SSH login.
+        let mut open = self.open.lock().await;
+        if let Some(hops) = open.clone() {
+            match hops.open(&self.host, self.port).await {
+                Ok(t) => return Ok((Box::new(t), addr)),
+                Err(e) => {
+                    tracing::info!(session = %self.id, "jump host connection not reused: {e:#}")
+                }
+            }
+        }
         let t = Tunnel::open(
             &self.mgr,
             &self.keys,
@@ -65,7 +78,8 @@ impl Dial for TunnelDial {
             self.keepalive,
         )
         .await?;
-        Ok((Box::new(t), report_addr(&self.host, self.port)))
+        *open = Some(t.hops());
+        Ok((Box::new(t), addr))
     }
 }
 
@@ -125,16 +139,106 @@ pub fn cert_key(id: &str) -> String {
 }
 
 pub struct RouteSpec {
-    pub id: String,
+    pub way: Way,
     pub kind: bridge::Kind,
-    pub host: String,
-    pub port: u16,
-    pub hops: Vec<Hop>,
-    pub keepalive: Option<Duration>,
     /// VNC: what the bridge logs in with.
     pub vnc: Option<bridge::vnc::VncAuth>,
     /// RDP: folders shared as drives.
     pub drives: Option<Arc<dyn bridge::rdpdr::MakeChannel>>,
+}
+
+/// Where a tab connects: directly or through its jump host, asking about a certificate
+/// it doesn't know.
+pub struct Way {
+    pub id: String,
+    pub host: String,
+    pub port: u16,
+    pub hops: Vec<Hop>,
+    pub keepalive: Option<Duration>,
+}
+
+impl Way {
+    pub fn build(
+        self,
+        mgr: &SessionManager,
+        keys: &Arc<HostKeys>,
+        certs: &Arc<CertStore>,
+    ) -> (Arc<dyn Dial>, Arc<dyn CertCheck>) {
+        let cert = Arc::new(PromptCert {
+            mgr: mgr.clone(),
+            store: certs.clone(),
+            id: self.id.clone(),
+            host: self.host.clone(),
+            port: self.port,
+        });
+        let dial: Arc<dyn Dial> = if self.hops.is_empty() {
+            Arc::new(TcpDial {
+                host: self.host,
+                port: self.port,
+                source: None,
+            })
+        } else {
+            Arc::new(TunnelDial {
+                mgr: mgr.clone(),
+                keys: keys.clone(),
+                id: self.id,
+                hops: self.hops,
+                host: self.host,
+                port: self.port,
+                keepalive: self.keepalive,
+                open: Default::default(),
+            })
+        };
+        (dial, cert)
+    }
+}
+
+/// An iLO console tab's events, on the same channel as the other desktops'.
+pub fn console_events(mgr: &SessionManager, id: &str) -> crate::bridge::web::WebSink {
+    use crate::bridge::web::WebEvent;
+    let app = mgr.app().clone();
+    let event = format!("desktop:event:{id}");
+    let id = id.to_string();
+    Arc::new(move |e: WebEvent| {
+        let (kind, why) = match &e {
+            WebEvent::Connected => ("connected", None),
+            WebEvent::Refused(e) => ("refused", Some(e)),
+            WebEvent::Closed(e) => ("closed", e.as_ref()),
+            WebEvent::Note(_) | WebEvent::Model(_) | WebEvent::Step(_) => ("", None),
+        };
+        if !kind.is_empty() {
+            tracing::info!(session = %id, "console {kind}{}", why.map(|e| format!(": {}", e.message)).unwrap_or_default());
+        }
+        let _ = app.emit(&event, console_payload(&e));
+        crate::session::wake_ui();
+    })
+}
+
+/// What the tab gets of a console event.
+pub fn console_payload(e: &crate::bridge::web::WebEvent) -> serde_json::Value {
+    use super::consoles::error_json;
+    use crate::bridge::web::{steps::From, WebEvent};
+    match e {
+        WebEvent::Note(n) => {
+            let (what, ms) = n.parts();
+            json!({ "kind": "note", "what": what, "ms": ms })
+        }
+        WebEvent::Model(m) => {
+            json!({ "kind": "model", "name": m.name, "firmware": m.firmware, "view_only": !m.known })
+        }
+        WebEvent::Step(s) => json!({
+            "kind": "step", "step": s.step.as_str(), "ok": s.why.is_none(),
+            "why": s.why.map(|w| w.as_str()), "http": s.http,
+            "bytes": s.message.map(|m| m.1),
+            "from": s.message.map(|m| if m.0 == From::Page { "page" } else { "server" }),
+        }),
+        WebEvent::Connected => json!({ "kind": "connected", "addr": "" }),
+        WebEvent::Refused(e) => json!({
+            "kind": "refused", "addr": "", "error": e.message, "reason": error_json(e) }),
+        WebEvent::Closed(e) => json!({
+            "kind": "closed", "addr": "", "error": e.as_ref().map(|e| e.message.clone()),
+            "reason": e.as_ref().map(error_json) }),
+    }
 }
 
 /// A bridge route for one connection attempt of a desktop tab.
@@ -144,32 +248,10 @@ pub fn route(
     certs: &Arc<CertStore>,
     spec: RouteSpec,
 ) -> Route {
-    let dial: Arc<dyn Dial> = if spec.hops.is_empty() {
-        Arc::new(TcpDial {
-            host: spec.host.clone(),
-            port: spec.port,
-        })
-    } else {
-        Arc::new(TunnelDial {
-            mgr: mgr.clone(),
-            keys: keys.clone(),
-            id: spec.id.clone(),
-            hops: spec.hops,
-            host: spec.host.clone(),
-            port: spec.port,
-            keepalive: spec.keepalive,
-        })
-    };
-    let cert: Arc<dyn CertCheck> = Arc::new(PromptCert {
-        mgr: mgr.clone(),
-        store: certs.clone(),
-        id: spec.id.clone(),
-        host: spec.host.clone(),
-        port: spec.port,
-    });
+    let id = spec.way.id.clone();
+    let (dial, cert) = spec.way.build(mgr, keys, certs);
     let app = mgr.app().clone();
-    let event = format!("desktop:event:{}", spec.id);
-    let id = spec.id.clone();
+    let event = format!("desktop:event:{id}");
     let events: bridge::EventSink = Arc::new(move |e: Event| {
         let payload = match &e {
             Event::Connected { addr } => json!({ "kind": "connected", "addr": addr }),

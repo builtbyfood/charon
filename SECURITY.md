@@ -42,20 +42,24 @@ In scope, for example:
   VeNCrypt certificate check (`data/known_certs.json`). By design, an RDP tab's
   password is handed to the in-tab RDP client for NLA (CredSSP); VNC passwords
   stay in the bridge;
-- Port forwards (Round 6): a forward listening on more than its bind (127.0.0.1
+- Session claims: a client using a session another client holds, a
+  claimed tab receiving the user's keys (in block mode), pastes or broadcast
+  input, `acquire_local` handing out a tab the user opened, or a claim surviving
+  the user's Take over without the client being told;
+- Port forwards: a forward listening on more than its bind (127.0.0.1
   by default), a remote forward's channel reaching anything but its own target,
   the connection accepting `forwarded-tcpip` channels it didn't ask for, an MCP
   `open_forward` that exposes something (remote, or a non-loopback bind) opening
   without the user's yes. A forward the user binds to 0.0.0.0 is reachable from
   their network by their choice;
-- Claude Code sessions (Agents, Round 5): a headless session Charon runs using
+- Claude Code sessions (Agents): a headless session Charon runs using
   a tool that needs permission without the user's Approve (or "Allow this tool
   for this session"), a prompt answered for the wrong session, a hook listener
   (127.0.0.1, `charon --agent-hook`) accepting events without that session's
   token, or the per-session settings file (it holds the token) being readable by
   other users. Also: a session allow covering more than it names (a command
   outside its first word, a write outside its folder) or covering a command on the
-  always-ask list (docs/ROUND5.md, "Session allows"). A session started with
+  always-ask list. A session started with
   *accept edits* / *bypass permissions* acts without asking by the user's choice;
 - MCP desktop control: an agent clicking or typing on a desktop without a grant
   (exec-approve) or at the read tier, a grant outliving its expiry, Revoke or the

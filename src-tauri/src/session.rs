@@ -153,6 +153,15 @@ impl SessionInfo {
     }
 }
 
+/// How long a terminal session gets to close cleanly.
+const CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Desktop sessions have no limit here: an iLO's logout has its own, and cut short it
+/// would leave the login open on the server.
+fn close_limit(kind: &str) -> Option<std::time::Duration> {
+    (!crate::desktop::is_desktop(kind)).then_some(CLOSE_TIMEOUT)
+}
+
 /// Open sessions by id.
 type SessionMap = HashMap<String, (SessionInfo, Arc<dyn Session>)>;
 
@@ -164,6 +173,8 @@ pub struct SessionManager {
     last_write: Arc<Mutex<HashMap<String, std::time::Instant>>>,
     /// Sessions mid-connect waiting for the user to accept/reject a host key.
     hostkey_prompts: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
+    /// Sessions the user disconnected while their tab stayed open.
+    pub off: Arc<crate::useroff::UserOff>,
 }
 
 impl SessionManager {
@@ -173,14 +184,19 @@ impl SessionManager {
             inner: Arc::new(Mutex::new(HashMap::new())),
             last_write: Arc::new(Mutex::new(HashMap::new())),
             hostkey_prompts: Arc::new(Mutex::new(HashMap::new())),
+            off: Arc::default(),
         }
     }
 
     /// Register that session `id` is about to ask about a host key; the receiver
-    /// resolves when `answer_hostkey` is called (or is dropped if it never is).
+    /// resolves when `answer_hostkey` is called (or is dropped if it never is, at once for
+    /// a session the user disconnected).
     pub async fn expect_hostkey_answer(&self, id: &str) -> oneshot::Receiver<bool> {
         let (tx, rx) = oneshot::channel();
-        self.hostkey_prompts.lock().await.insert(id.to_string(), tx);
+        let mut pending = self.hostkey_prompts.lock().await;
+        if !self.off.has(id) {
+            pending.insert(id.to_string(), tx);
+        }
         rx
     }
 
@@ -209,17 +225,45 @@ impl SessionManager {
         self.inner.lock().await.insert(info.id.clone(), (info, s));
     }
 
+    /// Register a session that has just connected, unless the user disconnected it
+    /// meanwhile: then it is closed and this fails.
+    pub async fn admit(&self, info: SessionInfo, s: Arc<dyn Session>) -> Result<()> {
+        {
+            let mut g = self.inner.lock().await;
+            if !self.off.has(&info.id) {
+                g.insert(info.id.clone(), (info, s));
+                return Ok(());
+            }
+        }
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, s.close()).await;
+        Err(anyhow!(crate::useroff::refusal(&info.id)))
+    }
+
+    /// End session `id` and forget it. A server that no longer answers can't hold up a
+    /// terminal: after `CLOSE_TIMEOUT` the connection is dropped as it is.
+    pub async fn end(&self, id: &str) {
+        let Some((info, s)) = self.inner.lock().await.remove(id) else {
+            return;
+        };
+        let Some(limit) = close_limit(&info.kind) else {
+            let _ = s.close().await;
+            return;
+        };
+        if tokio::time::timeout(limit, s.close()).await.is_err() {
+            tracing::warn!(session = %id, "no clean close within {limit:?}; connection dropped");
+        }
+    }
+
     pub async fn get(&self, id: &str) -> Result<Arc<dyn Session>> {
         self.inner
             .lock()
             .await
             .get(id)
             .map(|(_, s)| s.clone())
-            .ok_or_else(|| anyhow!("no session {id}"))
-    }
-
-    pub async fn remove(&self, id: &str) {
-        self.inner.lock().await.remove(id);
+            .ok_or_else(|| match self.off.has(id) {
+                true => anyhow!("session {id} was disconnected by the user"),
+                false => anyhow!("no session {id}"),
+            })
     }
 
     pub async fn set_shell(&self, id: &str, shell: Option<String>) -> Result<()> {
@@ -457,6 +501,19 @@ impl Coalescer {
         self.buf.clear();
         self.chunks = 0;
         self.last_flush = std::time::Instant::now();
+    }
+}
+
+#[cfg(test)]
+mod close_tests {
+    #[test]
+    fn an_ilo_gets_its_time_to_log_out() {
+        for kind in ["ilo", "rdp", "vnc"] {
+            assert_eq!(super::close_limit(kind), None, "{kind}");
+        }
+        for kind in ["ssh", "serial", "local"] {
+            assert!(super::close_limit(kind).is_some(), "{kind}");
+        }
     }
 }
 

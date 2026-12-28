@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html><head><title>made-up console</title>
+<!-- A made-up console page for `page_in_a_browser`. It handles keys the way the iLO's
+     page does, faults included: handlers come off when the pointer leaves the picture. -->
+</head><body>
+<div id="bar" style="height:40px;background:#ddd">toolbar</div>
+<canvas id="rc_video" width="640" height="360" style="background:#000"></canvas>
+<pre id="log"></pre>
+<script>
+  var log = function (t) { document.getElementById("log").textContent += t + "\n"; };
+  log("parent: " + (window.parent.document === document));
+  var key = /ircSessionKey=([^;]*)/.exec(document.cookie)[1];
+  log("key length: " + key.length);
+  var w = new Worker("js/worker_decoder.js");
+  w.postMessage({ func: "open", host: location.host, key: key });
+  w.onmessage = function (e) { log(e.data); };
+  var c = document.getElementById("rc_video"), g = c.getContext("2d"), n = 0;
+  function draw() {
+    var im = g.createImageData(640, 360);
+    for (var i = 0; i < im.data.length; i += 4) { im.data[i] = window.still ? 80 : (i >> 6) + n * 20; im.data[i + 3] = 255; }
+    g.putImageData(im, 0, 0); n++;
+  }
+  draw(); setInterval(draw, 300);
+  window.addEventListener("message", function (e) { if (e.data.stall) w.postMessage({ func: "stall", ms: e.data.stall }); });
+  var down = {}, calls = 0;
+  window.stats = function () { return { calls: calls, active: document.activeElement === c }; };
+  function onKey(e) {
+    calls++;
+    var on = e.type === "keydown", k = e.code;
+    var hid = /^Key/.test(k) ? k.charCodeAt(3) - 61 : { ShiftLeft: 225, ControlLeft: 224, Space: 44, F9: 66 }[k];
+    if (hid && !!down[hid] !== on) {
+      down[hid] = on;
+      var r = [0, 0, 0, 0, 0, 0, 0, 0], j = 2;
+      for (var h = 0; h < 256; h++) if (down[h]) { if (h >= 224) r[0] |= 1 << (h - 224); else if (j < 8) r[j++] = h; }
+      w.postMessage({ func: "send", bytes: [1, 0].concat(r) });
+    }
+    e.preventDefault();
+  }
+  function on() { c.contentEditable = "true"; c.focus(); c.contentEditable = "false"; c.addEventListener("keydown", onKey); c.addEventListener("keyup", onKey); }
+  function off() { c.removeEventListener("keydown", onKey); c.removeEventListener("keyup", onKey); }
+  c.addEventListener("mouseover", on); c.addEventListener("mouseout", off); on();
+</script></body></html>

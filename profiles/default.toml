@@ -69,11 +69,13 @@ remote_man = true
 tip_of_the_day = true
 
 [agents]
-enabled = false                 # Round 5: Agents sidebar tab (Claude Code sessions), Settings -> Agents
+enabled = false                 # Agents sidebar tab (Claude Code sessions), Settings -> Agents
 claude_path = ""                # empty = claude on PATH (or ~/.local/bin)
 always_ask = true               # headless: broadcast.confirm_prefixes, sudo, | sh, writes outside the project always ask
+claimed_input = "block"         # typing into a tab an MCP client claimed: "block" (Take over / Watch only), "warn" or "allow"
 
 [mcp]
 enabled = false                 # phase 3
-port = 0                         # 0 = random free port; token is per-launch (Settings → MCP)
+port = 0                         # 0 = a free port is chosen at the first start and kept (MCP)
+new_token_at_start = false       # true = a new token at every start, instead of one kept until Regenerate
 default_tier = "read"

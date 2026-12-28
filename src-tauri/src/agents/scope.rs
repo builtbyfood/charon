@@ -1,5 +1,5 @@
 //! What "Allow … for this session" grants in a headless Agent tab, and what
-//! always asks however much was allowed (docs/ROUND5.md, "Session allows").
+//! always asks however much was allowed.
 //!
 //! - Shell tools (Bash, PowerShell): a session allow is the first word of each
 //!   command in the line, as Claude Code's own rule syntax spells it

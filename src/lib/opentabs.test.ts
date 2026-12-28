@@ -53,8 +53,43 @@ test("restorePlan of nothing", () => {
 
 test("desktop tabs are saved and come back as desktops", () => {
   const nodes = [{ id: "r", parent_id: null, kind: "rdp", name: "win11", sort: 0, settings: {} }] as Node[];
-  const w = toSaved([{ id: "1", title: "win11", open: { kind: "rdp", nodeId: "r" } }, { id: "2", title: "x", open: { kind: "vnc", host: "lab", port: 5901 } }], "1");
+  const w = toSaved([{ id: "1", title: "win11", open: { kind: "rdp", nodeId: "r" } }, { id: "2", title: "x", open: { kind: "vnc", host: "lab", port: 5901 } }, { id: "3", title: "y", open: { kind: "ilo", host: "ilo-lab" } }], "1");
   const plan = restorePlan({ main: w }, nodes);
-  assert.deepEqual(plan.tabs.map((t) => t.open), [{ kind: "rdp", nodeId: "r" }, { kind: "vnc", host: "lab", user: undefined, port: 5901 }]);
+  assert.deepEqual(plan.tabs.map((t) => t.open), [{ kind: "rdp", nodeId: "r" }, { kind: "vnc", host: "lab", user: undefined, port: 5901 }, { kind: "ilo", host: "ilo-lab", user: undefined, port: undefined }]);
   assert.equal(restorePlan({ main: { tabs: [{ title: "?", open: { kind: "rdp" } }], active: 0 } }, nodes).tabs.length, 0, "no host, no node: dropped");
+});
+
+test("a tab the user disconnected comes back disconnected, the others connect", () => {
+  const nodes = [{ id: "i", parent_id: null, kind: "ilo", name: "ilo-lab", sort: 0, settings: {} }] as Node[];
+  const w = toSaved([
+    { id: "1", title: "a", open: { kind: "ilo", nodeId: "i", off: true } },
+    { id: "2", title: "b", open: { kind: "vnc", host: "lab", off: true } },
+    { id: "3", title: "c", open: { kind: "ilo", nodeId: "i", off: false } },
+  ], "1");
+  const back = restorePlan(JSON.parse(JSON.stringify({ main: w })), nodes);
+  assert.deepEqual(back.tabs.map((t) => t.open.off), [true, true, undefined]);
+});
+
+test("a disconnected SSH, serial or local tab comes back disconnected too", () => {
+  const w = toSaved([
+    { id: "1", title: "web", open: { kind: "ssh", nodeId: "web", off: true } },
+    { id: "2", title: "ops@h", open: { kind: "ssh", user: "ops", host: "h", off: true } },
+    { id: "3", title: "console", open: { kind: "serial", nodeId: "box", off: true } },
+    { id: "4", title: "local", open: { kind: "local", off: true } },
+    { id: "5", title: "local", open: { kind: "local" } },
+  ], "1");
+  const back = restorePlan(JSON.parse(JSON.stringify({ main: w })), nodes);
+  assert.deepEqual(back.tabs.map((t) => [t.open.kind, t.open.off]),
+    [["ssh", true], ["ssh", true], ["serial", true], ["local", true], ["local", undefined]]);
+});
+
+test("a tab comes back as the type its connection has now, disconnected if it was", () => {
+  const kinds = ["ssh", "local", "serial", "rdp", "vnc", "ilo"] as const;
+  for (const was of kinds) for (const now of kinds) {
+    const all = [{ id: "n", parent_id: null, kind: now, name: "x", sort: 0, settings: {} }] as Node[];
+    for (const off of [undefined, true]) {
+      const w = toSaved([{ id: "1", title: "x", open: { kind: was, nodeId: "n", off } }], "1");
+      assert.deepEqual(restorePlan({ main: w }, all).tabs.map((t) => t.open), [{ kind: now, nodeId: "n", ...(off ? { off } : {}) }]);
+    }
+  }
 });

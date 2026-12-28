@@ -4,6 +4,190 @@ All notable changes to Charon are recorded here. Versions follow semver; the
 canonical version lives in `src-tauri/tauri.conf.json` and is propagated to
 `package.json` and `Cargo.toml` by `npm run bump` (`scripts/bump-version.mjs`).
 
+## 0.11.4
+
+### Added
+- **Change the type of a saved connection.** *Edit* has the *Type* list that a new connection
+  has: SSH, local, serial, RDP, VNC and iLO, each to each. The connection keeps its place,
+  name, colour, tags, host and login. The form says what the change does before you save, and
+  switching back brings every field back. Until *Save* nothing changes.
+  - The old type's default port becomes the new one's. A port of your own stays, with a note.
+  - An SSH key is taken out of a connection whose new type can't use it. It stays in the vault.
+  - The MCP tier and the MCP sudo switch go back to the default, never to a wider tier.
+  - *Save drops: …* names the settings the new type has no use for.
+  - The jump host of other connections can't become another type; the form names them.
+  - An open tab stays as it is. **Reconnect** in it, or opening the connection again, uses the
+    new type. After a restart the tab comes back as the new type, disconnected if it was.
+
+### Changed
+- RDP and iLO ask for a login when the credential (a folder's, say) is an SSH key, instead of
+  only refusing.
+- An agent has the *read* tier only in a tab whose connection was given another type since.
+
+### Fixed
+- The editor showed fields that the type doesn't use (*Shell* for RDP, *Host* for serial).
+- The editor asked for the list of serial ports without a pause on a computer that has none.
+
+## 0.11.3
+
+### Added
+- **The MCP server keeps its port and token** from one start to the next, so an agent set up
+  once stays set up. The first start chooses a free port. MCP → *Port*: type another
+  (1024 to 65535) or *Choose a free port*. A port already set in the profile is kept.
+- The token stays until *regenerate*. It is saved in a file that only you can read
+  (`mcp-token.json`), not in the settings; where that protection can't be set, the token
+  lasts for one run and the panel says so. *New token at every start* brings back the old way.
+- **Port in use**: Charon waits a few seconds, then runs on a temporary port and says which
+  port is taken and by what, in the MCP panel and on the sidebar's **MCP ⚠** button, with *Try
+  again* and *Use a new port* (which comes with a new token). Agents over stdio go on working.
+
+### Changed
+- Agents set up over HTTP need the new config **once** after this update.
+- The panel recommends the stdio config. A stdio agent waits up to 8 seconds for a Charon
+  that is restarting instead of failing at once.
+
+### Fixed
+- Changing any setting could turn the MCP server off again at the next start: the settings
+  window wrote back its older copy of the MCP settings.
+- After *regenerate*, or after turning the server off, connections that were already open went
+  on working with the old token. They are closed now.
+- `mcp-endpoint.json` left by a Charon that has ended could make the stdio proxy send the
+  token to another program on that port. It checks who listens there first (Windows, Linux).
+- A second Charon on the same data folder took the first one's stdio agents, and cut them off
+  when it closed.
+
+## 0.11.2
+
+### Added
+- **Disconnect** for SSH, serial and local shell tabs, as iLO, RDP and VNC tabs have it: at
+  the bottom right of the tab, next to **Reconnect**, and in the tab's right-click menu. The
+  tab stays with its title, its place and everything printed in it. *Reconnect* starts a new
+  session below the old output.
+- SSH: the port forwards, jump hosts and file pane of that tab end with it; other tabs to the
+  same host are not touched. A connect under way, a host key question or a login prompt is
+  cancelled. Serial: the port is free for other programs at once. Local: the shell and what
+  runs in it end, as when closing the tab. Like closing a tab, Disconnect doesn't ask first.
+- Nothing typed, pasted, broadcast or sent by the sudo button reaches a disconnected tab, and
+  nothing is kept for after *Reconnect*. No key reconnects it.
+- A tab you disconnected stays so after a restart and in another window. An agent that calls
+  on its session is told that the user disconnected it, and can't connect it again.
+
+### Fixed
+- Reconnect on an open serial tab waits until the port is released before opening it again.
+- Closing a tab while it was still connecting could leave that connection open without a tab.
+
+## 0.11.1
+
+For a first look at an iLO 7. Charon's console was made from iLO 5 and 6; an iLO 7 has not
+been tried.
+
+### Added
+- **Connection steps** in the iLO tab's *Connection list*: TLS, certificate, generation and
+  firmware, sign-in, page, script patches, console socket, first message, first picture and
+  sign-out, each *ok*, *failed* or *skipped*, with the HTTP status and a fixed reason. *Copy*
+  takes them along. No address, host name, serial number or typed text is in them.
+- **Generation and firmware** of the iLO, read before the sign-in, in the tab.
+- **View only** on every iLO that isn't a 5 or 6, or doesn't say what it is: keys, mouse, Send
+  text, agents, virtual media and the page's own buttons are held back, "all keys up" too,
+  until you press *Allow typing* and confirm. That lasts for the connection. Agents can't
+  allow it. Charon never takes over a console there.
+- On such an iLO the first message goes out only if every byte of it is where Charon knows
+  it. If the page shows a login form of its own, the tab covers it.
+
+### Changed
+- A console page that is missing, moved or refused is told at once, not after 45 seconds, and
+  Charon signs out of the iLO right away when the console page fails.
+- Screenshots work with pages that draw with WebGL 2.
+
+## 0.11.0
+
+### Added
+- **An agent can open a saved iLO connection.** New MCP tools `open_connection` (by the
+  connection's id, nothing else) and `close_connection` (only tabs that client opened; the
+  iLO session is logged out and the tab stays). The connection's tier decides: *read*
+  refuses, *exec-approve* asks you each time, *trusted* opens at once. Control of the
+  console is still asked for separately.
+- Certificates, jump host keys, logins and *console in use* stay with you, in the tab. The
+  tab opens behind the one you're in, with the agent's violet bar, and says *answer needed*
+  in the tab bar when it waits for you. This mark is on every RDP, VNC and iLO tab.
+- A tab you disconnected is never opened by an agent, a refused login is never repeated by
+  one, and one client has at most 4 connections open.
+- MCP `list_connections` says whether a tab shows the connection (`open`).
+
+## 0.10.2
+
+### Added
+- **Disconnect** for iLO, RDP and VNC tabs, at the bottom right of the tab and in the
+  tab's right-click menu. The connection ends and the tab stays, with a **Reconnect**
+  button (or press Enter). An iLO's session is logged out, so its slot is free; if the iLO
+  doesn't confirm that, the tab says so. Held keys are let go, a running Send text stops
+  and an agent's control ends.
+- A tab you disconnected stays so after a restart and when it moves to another window. No
+  agent can use or reconnect it.
+
+### Changed
+- **Reconnect** is always at the bottom right of these tabs, next to Disconnect.
+
+## 0.10.1
+
+### Fixed
+- **iLO console: a key that was down when the page reloaded, or its connection closed,
+  stayed down** on the server, which went on repeating it. Every key is now let go when the
+  page goes away and first thing on every new connection. Nothing old is sent again.
+
+### Added
+- iLO console: how a key is sent can be chosen beside *steady keys*. **10 ms** (default,
+  as before) or **together**, both halves in one packet, so a network stall can't fall
+  between them.
+- iLO console: **Connection list** with Copy: stalls, reconnects, page loads, late key-ups.
+  Times only, never keys or text.
+
+## 0.10.0
+
+### Added
+- **iLO consoles in a tab.** New connection type *iLO console (HPE)*: the iLO's own HTML5
+  console, logged in with the connection's credential, directly or through a jump host.
+  The password and session key stay in Charon's backend, and the iLO session ends with
+  the tab. Wrong password, no licence, missing privilege, console disabled, in use and too
+  many sessions are named; a console in use is taken over only if you say so.
+- **Steady keys** (on by default, switch at the bottom of the tab): each key goes to the
+  server as a short tap, so a late or lost key-up no longer types a character many times.
+- **Send text** (button or Ctrl+Shift+V): types a text or a vault password into an iLO
+  console, with progress and Cancel. US and UK server keyboards.
+- The MCP `desktop_*` tools work on iLO consoles, with the same grants and logging.
+
+Live checks: see `docs/TESTING.md`, section 8e.
+
+## 0.9.0
+
+### Added
+- **Session claims: agents mark the tabs they're using.** New MCP tools
+  `claim_session`, `release_session` and `acquire_local`; `list_sessions` reports
+  `claimed_by`. While an MCP client holds a tab: **⚙ Claude** before its title, a
+  violet tab stripe and border, and a bar *In use by Claude Code · <label> · since
+  14:02 · Release*. Your keys are held back (first key: **Take over** / **Watch
+  only**; Settings → Agents: block / warn / allow), pastes are refused, and
+  broadcast skips the tab. Take over (or Release) gives it back, and the agent's
+  next command there fails with *session reclaimed by user*. Claims end on
+  release, the client leaving, the MCP server stopping, the tab closing, or 30
+  min without activity.
+- `acquire_local` gives an agent a local shell of its own (*local · Claude*),
+  never one of yours. Its tier is the Local tab tier (read refuses it).
+- `run_command` on an unclaimed tab claims it for that command only; on a tab
+  the agent holds it skips the "user is typing" guard; on another client's tab it
+  is refused.
+- **⚙ N claimed** chip in every status bar (list, Release, Release all), and
+  *In use by agents* in Sidebar → Agents.
+- Claude Code sessions started from the Agents panel open as *local · Claude*
+  tabs that show the claim bar while the session runs (typing there is never
+  blocked).
+- MCP clients get an `Mcp-Session-Id`; a client leaving (HTTP DELETE, or the
+  stdio proxy's input closing) releases its claims.
+
+### Changed
+- The one-time approval dialog says what it asks (take over a session, a local
+  shell, a port forward) instead of "press a key combo" for all of them.
+
 ## 0.8.3
 
 ### Fixed
@@ -85,7 +269,7 @@ canonical version lives in `src-tauri/tauri.conf.json` and is propagated to
 ### Changed
 - *+ New* starts on the cheapest model (`haiku`); clear it for Claude Code's
   default.
-- TESTING.md §8c and docs/ROUND5.md say what costs money: only headless
+- TESTING.md §8c says what costs money: only headless
   sessions, billed to the user's own `claude` sign-in; Charon adds nothing.
 
 ## 0.7.1
@@ -183,7 +367,7 @@ Fixes from the first MCP desktop-control run on a real RDP host.
 
 ## 0.5.0
 
-Round 4: RDP and VNC in a tab, with MCP desktop control.
+RDP and VNC in a tab, with MCP desktop control.
 
 ### Added
 - **RDP and VNC tabs.** New host types *RDP desktop* and *VNC desktop*. The desktop

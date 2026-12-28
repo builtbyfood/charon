@@ -381,6 +381,8 @@ async fn walk_hops(
 
 fn tunnel_config(keepalive: Option<std::time::Duration>) -> Arc<client::Config> {
     Arc::new(client::Config {
+        // Keys of a desktop or console go through here: no waiting for a full packet.
+        nodelay: true,
         inactivity_timeout: None,
         keepalive_interval: keepalive,
         keepalive_max: 3,
@@ -394,10 +396,37 @@ fn tunnel_config(keepalive: Option<std::time::Duration>) -> Arc<client::Config> 
 pub struct Tunnel {
     stream: russh::ChannelStream<client::Msg>,
     /// The hop connections; dropping them would close the channel.
-    _hops: Vec<Handle<Handler>>,
+    hops: TunnelHops,
+}
+
+/// The authenticated jump-host connections behind a `Tunnel`, shared so that more
+/// channels can be opened over them (an iLO console needs several connections).
+#[derive(Clone)]
+pub struct TunnelHops(Arc<Vec<Handle<Handler>>>);
+
+impl TunnelHops {
+    /// Another channel to `host:port` through the last hop. Fails when that SSH
+    /// connection is gone; the caller then opens a new `Tunnel`.
+    pub async fn open(&self, host: &str, port: u16) -> Result<Tunnel> {
+        let last = self.0.last().context("a tunnel has at least one hop")?;
+        anyhow::ensure!(!last.is_closed(), "the jump host connection is closed");
+        let chan = last
+            .channel_open_direct_tcpip(host, port as u32, "127.0.0.1", 0)
+            .await
+            .with_context(|| format!("the jump host could not reach {host}:{port}"))?;
+        Ok(Tunnel {
+            stream: chan.into_stream(),
+            hops: self.clone(),
+        })
+    }
 }
 
 impl Tunnel {
+    /// The hop connections, for opening more channels.
+    pub fn hops(&self) -> TunnelHops {
+        self.hops.clone()
+    }
+
     pub async fn open(
         mgr: &SessionManager,
         keys: &Arc<HostKeys>,
@@ -412,7 +441,7 @@ impl Tunnel {
         let (hops, stream) = walk_hops(mgr, keys, id, &config, hops, (host, port)).await?;
         Ok(Self {
             stream: stream.expect("hops were given, so the last one opened a channel"),
-            _hops: hops,
+            hops: TunnelHops(Arc::new(hops)),
         })
     }
 }

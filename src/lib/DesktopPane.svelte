@@ -1,10 +1,4 @@
 <script module lang="ts">
-  /** What an RDP/VNC tab opens. `sid` is the session id, kept when the tab moves windows. */
-  export interface DesktopOpen {
-    kind: "rdp" | "vnc";
-    sid: string;
-    nodeId?: string; host?: string; port?: number; user?: string;
-  }
   // The IronRDP wasm module (6 MB) loads once, the first time an RDP tab connects.
   type RdpModule = typeof import("@devolutions/iron-remote-desktop-rdp");
   let rdpModule: Promise<RdpModule> | null = null;
@@ -23,20 +17,22 @@
   import { onMount, onDestroy, tick } from "svelte";
   import type RFB from "@novnc/novnc";
   import {
-    desktopConnect, desktopCertAnswer, desktopRevoke, onDesktopCert, onDesktopEvent, onDesktopGrant, onHostKeyPrompt, sshHostKeyAnswer,
-    onMcpDesktop, mcpAnswer, sessionClose, isOpenError, vaultSet, linkCredential, notifyChanged, readText, writeText,
-    desktopFilesList, desktopFileRead, desktopSaveTarget, desktopFileWrite,
-    type CertPrompt, type HostKeyPrompt, type DesktopConnected, type McpDesktopReq, type ResizeMode,
+    readText, writeText, desktopFilesList, desktopFileRead, desktopSaveTarget, desktopFileWrite,
+    type DesktopConnected, type McpPaneReq, type ResizeMode,
   } from "./api";
   import { open as pickOpen } from "@tauri-apps/plugin-dialog";
   import { addDropTarget } from "./filedrop";
   import { chunks, describeSet, fileMeta, fmtBytes } from "./rdpfiles";
-  import { nextRetry, retryText, worthRetrying, type Retry } from "./autoreconnect";
+  import { DeskLink, errorText, type DesktopOpen } from "./desklink.svelte";
   import { SCANCODES, codeFor, comboPlan, desktopPoint, hashPixels, keysymFor, keysymForChar, rdpSize, rdpTextPlan } from "./desktopkeys";
+  import DeskAgentBar from "./DeskAgentBar.svelte";
+  import DeskPrompts from "./DeskPrompts.svelte";
+  import DeskOff from "./DeskOff.svelte";
   import McpBar from "./McpBar.svelte";
   import McpChip from "./McpChip.svelte";
+  import ClaimsChip from "./ClaimsChip.svelte";
 
-  let { open, title = "", color, active = false, onsession, onabort, onclosed }: {
+  let { open, title = "", color, active = false, onsession, onabort, onclosed, onoff, onwaiting, onretype }: {
     open: DesktopOpen;
     title?: string;
     color?: string;
@@ -45,16 +41,33 @@
     /** The user rejected the certificate / host key: close the tab. */
     onabort?: () => void;
     onclosed?: (reason: string) => void;
+    onoff?: (off: boolean) => void;
+    onretype?: () => void;
+    onwaiting?: (waiting: boolean) => void;
   } = $props();
 
-  type Status = "connecting" | "cert" | "hostkey" | "auth" | "up" | "closed";
-  let status = $state<Status>("connecting");
-  let message = $state("");
+  // Connecting, prompts, reconnect and agent control (desklink.svelte.ts).
+  // svelte-ignore state_referenced_locally
+  const link = new DeskLink({
+    open, title: () => title,
+    start: async (c, password) => {
+      drivesNote = c.drives_error ? { ok: false, text: `drives not shared: ${c.drives_error}` } : null;
+      if (open.kind === "rdp") await connectRdp(c, password); else await connectVnc(c);
+    },
+    stop: disconnectClient,
+    // IronRDP and noVNC report their own ends (and a previous attempt's route may
+    // close after this one started), so only the drives matter here.
+    onevent: (e) => { if (e.kind === "drives") drivesNote = { ok: e.ok, text: e.ok ? `drives: ${e.message}` : `drives not shared: ${e.message}` }; },
+    mcp: mcpDo,
+    onrevoked: () => (agentPtr = null),
+    onsession: (sid) => onsession?.(sid), onabort: () => onabort?.(), onclosed: (why) => onclosed?.(why), onoff: (off) => onoff?.(off), onwaiting: (w) => onwaiting?.(w), onretype: () => onretype?.(),
+  });
+  const status = $derived(link.status);
+  const info = $derived(link.info);
   let paneEl = $state<HTMLDivElement | null>(null);
   let canvasEl = $state<HTMLCanvasElement | null>(null);
   let vncEl = $state<HTMLDivElement | null>(null);
   let paneW = $state(0), paneH = $state(0);
-  let info = $state<DesktopConnected | null>(null);
   /** Desktop size in desktop pixels (RDP: the canvas; VNC: the framebuffer). */
   let desk = $state({ w: 0, h: 0 });
   /** View: "fit" scales the desktop into the pane, "1:1" shows it pixel for pixel (scrolls). */
@@ -62,19 +75,6 @@
   const mode = $derived<ResizeMode>(info?.settings.resize ?? "dynamic");
   const viewOnly = $derived(open.kind === "vnc" && info?.settings.view_only === true);
 
-  // Prompts.
-  let cert = $state<CertPrompt | null>(null);
-  let certAnswered = $state(false);
-  let hostkey = $state<HostKeyPrompt | null>(null);
-  let authUser = $state(""), authPw = $state(""), saveAs = $state(""), authError = $state("");
-  let pwEl = $state<HTMLInputElement | null>(null);
-
-  // Agent control (MCP desktop tools).
-  let granted = $state(false);
-  let grantEnds = $state<number | null>(null);
-  let grantTimer: ReturnType<typeof setTimeout> | undefined;
-  let now = $state(Date.now());
-  let clock: ReturnType<typeof setInterval> | undefined;
   /** Where the agent last put the pointer (desktop pixels), drawn in its own colour. */
   let agentPtr = $state<{ x: number; y: number } | null>(null);
   let userPtr: { x: number; y: number } | null = null;
@@ -83,10 +83,7 @@
   let rdp: RdpSession | null = null;
   let rdpMod: RdpModule | null = null;
   let rfb: RFB | null = null;
-  let handedOff = false;
-  let destroyed = false;
   let unlisten: (() => void)[] = [];
-  let attemptUnlisten: (() => void)[] = [];
   let lastClipIn = "", lastClipOut = "";
 
   // RDP clipboard files (copy/paste and drag-and-drop, like mstsc): the web
@@ -102,130 +99,13 @@
   /** RDP shared folders: what the bridge says about them this connection. */
   let drivesNote = $state<{ ok: boolean; text: string } | null>(null);
 
-  // Auto-reconnect after an unexpected drop (autoreconnect.ts).
-  let retry = $state<Retry | null>(null);
-  let retryTimer: ReturnType<typeof setTimeout> | undefined;
-  /** Tries since the last good connection (0 = not in a retry run). */
-  let attempts = 0;
-
-  function cancelRetry() { clearTimeout(retryTimer); retryTimer = undefined; retry = null; }
-  /** The connection was lost (or a retry failed): try again later, or say why and stop. */
-  function lost(why: string, wasUp: boolean) {
-    cancelRetry();
-    const next = !destroyed && !handedOff && worthRetrying({ clean: false, wasUp: wasUp || attempts > 0, why }) ? nextRetry(attempts, Date.now()) : null;
-    showClosed(why);
-    if (!next) { attempts = 0; return; }
-    retry = next;
-    console.info(`[charon] desktop: ${open.kind} connection lost (${why}); retry ${next.attempt} in ${next.at - Date.now()} ms`);
-    retryTimer = setTimeout(() => { retry = null; attempts = next.attempt; connect(); }, next.at - Date.now());
-  }
-  /** The user's Reconnect (button, tab menu): now, and a fresh retry count. */
-  export function reconnect() { cancelRetry(); attempts = 0; connect(); }
-
-  // ---- connect
-
-  async function connect(password?: string, user?: string) {
-    if (destroyed) return;
-    clearTimeout(retryTimer); retry = null;
-    disconnectClient();
-    status = "connecting"; message = ""; cert = null; certAnswered = false; hostkey = null;
-    for (const u of attemptUnlisten) u();
-    attemptUnlisten = [
-      await onDesktopCert(open.sid, (p) => { cert = p; certAnswered = false; status = "cert"; }),
-      await onHostKeyPrompt(open.sid, (p) => { hostkey = p; status = "hostkey"; }),
-      // Only "connected" matters here: IronRDP and noVNC report their own ends (and a
-      // previous attempt's route may close after this one started).
-      await onDesktopEvent(open.sid, (e) => {
-        if (e.kind === "connected" && (status === "cert" || status === "hostkey")) status = "connecting";
-        if (e.kind === "drives") drivesNote = { ok: e.ok, text: e.ok ? `drives: ${e.message}` : `drives not shared: ${e.message}` };
-      }),
-    ];
-    let c: DesktopConnected;
-    try {
-      c = await desktopConnect({ id: open.sid, kind: open.kind, node_id: open.nodeId, host: open.host, port: open.port,
-        user: user ?? open.user, password });
-    } catch (e) {
-      const oe = isOpenError(e) ? e : { kind: "error" as const, message: String(e), user: undefined };
-      if (oe.kind === "need_credential") { attempts = 0; askCredentials(password !== undefined ? oe.message : "", oe.user ?? user); return; }
-      if (attempts > 0) lost(oe.message, true); else showClosed(oe.message);
-      return;
-    }
-    // The RDP password goes to the client and nowhere else (not into reactive state).
-    const rdpPassword = c.password ?? "";
-    drivesNote = c.drives_error ? { ok: false, text: `drives not shared: ${c.drives_error}` } : null;
-    info = { ...c, password: null };
-    onsession?.(open.sid);
-    setGrant(c.control, c.control_expires_in_ms);
-    try {
-      if (open.kind === "rdp") await connectRdp(c, rdpPassword);
-      else await connectVnc(c);
-    } catch (e) {
-      const why = errorText(e);
-      console.info(`[charon] desktop: ${open.kind} connect failed: ${why}`);
-      if ((status as Status) === "closed") return; // a close event already said why
-      if (isWrongPassword(e, why)) { attempts = 0; askCredentials(why, c.user ?? undefined); return; }
-      if (attempts > 0) lost(why, true); else showClosed(why);
-    }
-  }
-
-  function showClosed(why: string) {
-    if (status === "closed" && message === why) return;
-    status = "closed"; message = why;
-    cert = null; hostkey = null;
-    onclosed?.(why);
-  }
-
-  /** IronRDP throws an IronError (kind() + backtrace()); everything else is an Error or a string. */
-  function errorText(e: unknown): string {
-    const ie = e as { kind?: () => number; backtrace?: () => string };
-    if (ie && typeof ie.backtrace === "function") return ie.backtrace().split("\n")[0].trim() || "RDP error";
-    return e instanceof Error ? e.message : String(e);
-  }
-  function isWrongPassword(e: unknown, why: string): boolean {
-    const ie = e as { kind?: () => number };
-    // IronErrorKind: WrongPassword = 1, LogonFailure = 2.
-    if (ie && typeof ie.kind === "function" && (ie.kind() === 1 || ie.kind() === 2)) return true;
-    return /password|authentication fail|logon fail/i.test(why);
-  }
-
-  function askCredentials(why: string, user?: string) {
-    authError = why;
-    authUser = user ?? authUser ?? "";
-    authPw = "";
-    status = "auth";
-    tick().then(() => pwEl?.focus());
-  }
-  const defaultSaveName = () => `${title || open.host || "desktop"} (${open.kind})`;
-  async function submitAuth(e: SubmitEvent) {
-    e.preventDefault();
-    const user = authUser.trim() || undefined;
-    if (open.kind === "rdp" && !user) { authError = "a user name is required"; return; }
-    const pw = authPw;
-    authPw = "";
-    if (saveAs.trim() && open.nodeId) {
-      try {
-        await vaultSet(saveAs.trim(), { kind: "password", value: pw });
-        await linkCredential(open.nodeId, saveAs.trim(), user);
-        notifyChanged("vault"); notifyChanged("connections");
-        await connect(undefined, user);
-        return;
-      } catch (err) { authError = `could not save: ${String(err)}`; }
-    }
-    await connect(pw, user);
-  }
-
-  async function answerCert(accept: boolean) {
-    if (!cert || certAnswered) return;
-    certAnswered = true;
-    await desktopCertAnswer(open.sid, accept).catch(() => {});
-    if (!accept) { cert = null; onabort?.(); }
-  }
-  async function answerHostKey(accept: boolean) {
-    if (!hostkey) return;
-    const k = hostkey;
-    await sshHostKeyAnswer(k.session, accept).catch(() => {});
-    hostkey = null;
-    if (accept) status = "connecting"; else onabort?.();
+  export function reconnect() { link.reconnect(); }
+  export function disconnect() { link.disconnect(); }
+  /** The user disconnected this tab. */
+  export function isOff(): boolean { return link.off; }
+  function onButtonKey(e: KeyboardEvent) {
+    // A key that is still held would press the button again and again.
+    if (e.repeat && (e.key === "Enter" || e.key === " ") && (e.target as HTMLElement).tagName === "BUTTON") { e.preventDefault(); return; }
   }
 
   // ---- RDP
@@ -237,10 +117,11 @@
   }
 
   async function connectRdp(c: DesktopConnected, password: string) {
+    const turn = link.turn;
     const m = await loadRdp();
     rdpMod = m;
     await tick();
-    if (!canvasEl || destroyed) return;
+    if (!canvasEl || link.destroyed || link.turn !== turn) return;
     const B = m.Backend;
     const size = rdpInitialSize();
     let b = new B.SessionBuilder();
@@ -270,7 +151,7 @@
     password = "";
     c.password = null;
     const session = await b.connect();
-    if (destroyed || handedOff) { session.shutdown(); return; }
+    if (link.destroyed || link.handedOff || link.turn !== turn) { session.shutdown(); return; }
     rdp = session;
     provider.setSession(session);
     ft = provider;
@@ -281,12 +162,12 @@
     const ds = session.desktopSize();
     desk = { w: ds.width, h: ds.height };
     lastSize = `${ds.width}x${ds.height}`;
-    status = "up"; message = ""; attempts = 0;
+    link.up();
     if (active) focusTerm();
     session.run().then(
       // Ended by protocol (logoff, an admin's disconnect, another login): no retry.
-      (t: { reason(): string }) => { if (rdp === session) { rdp = null; showClosed(t.reason() || "session ended"); } },
-      (e: unknown) => { if (rdp === session) { rdp = null; lost(errorText(e), true); } },
+      (t: { reason(): string }) => { if (rdp === session) { rdp = null; link.showClosed(t.reason() || "session ended"); } },
+      (e: unknown) => { if (rdp === session) { rdp = null; link.lost(errorText(e), true); } },
     );
   }
 
@@ -332,9 +213,10 @@
   // ---- VNC
 
   async function connectVnc(c: DesktopConnected) {
+    const turn = link.turn;
     const { default: RFBClass } = await import("@novnc/novnc");
     await tick();
-    if (!vncEl || destroyed) return;
+    if (!vncEl || link.destroyed || link.turn !== turn) return;
     const r = new RFBClass(vncEl, c.url, { shared: true });
     rfb = r;
     r.viewOnly = c.settings.view_only === true;
@@ -343,7 +225,7 @@
     applyVncView(r);
     r.addEventListener("connect", () => {
       if (rfb !== r) return;
-      status = "up"; message = ""; attempts = 0;
+      link.up();
       measureVnc();
       const cv = vncCanvas();
       if (cv) trackFrames(cv, true);
@@ -355,13 +237,13 @@
       const clean = (ev as CustomEvent<{ clean: boolean }>).detail?.clean;
       if (status === "auth" || status === "closed") return;
       const wasUp = status === "up";
-      if (clean) showClosed("disconnected"); else lost(message || "connection lost", wasUp);
+      if (clean) link.showClosed("disconnected"); else link.lost(link.message || "connection lost", wasUp);
     });
     r.addEventListener("securityfailure", (ev: Event) => {
       const d = (ev as CustomEvent<{ status: number; reason?: string }>).detail;
       const why = d?.reason || "the VNC server refused the login";
-      if (/password|authentication/i.test(why)) askCredentials(why, c.user ?? undefined);
-      else message = why;
+      if (/password|authentication/i.test(why)) link.askCredentials(why, c.user ?? undefined);
+      else link.message = why;
     });
     r.addEventListener("clipboard", (ev: Event) => {
       const text = (ev as CustomEvent<{ text: string }>).detail?.text ?? "";
@@ -385,8 +267,8 @@
   function disconnectClient() {
     if (ft) { const p = ft; ft = null; try { p.dispose(); } catch { /* gone */ } }
     incoming = null; xfer = null;
-    if (rdp) { const s = rdp; rdp = null; try { s.shutdown(); } catch { /* already gone */ } }
-    if (rfb) { const r = rfb; rfb = null; try { r.disconnect(); } catch { /* already gone */ } }
+    if (rdp) { const s = rdp; rdp = null; try { s.releaseAllInputs(); s.shutdown(); } catch { /* already gone */ } }
+    if (rfb) { const r = rfb; rfb = null; try { r.viewOnly = true; /* lets go of held keys */ r.disconnect(); } catch { /* already gone */ } }
   }
 
   /** The canvas the desktop is drawn on (RDP's own, or noVNC's). */
@@ -456,19 +338,6 @@
   }
 
   // ---- agent control
-
-  function setGrant(on: boolean, ms: number | null) {
-    clearTimeout(grantTimer);
-    granted = on;
-    grantEnds = on && ms !== null ? Date.now() + ms : null;
-    if (!on) agentPtr = null;
-    if (on && ms !== null) grantTimer = setTimeout(() => setGrant(false, null), ms);
-  }
-  async function revoke() { await desktopRevoke(open.sid).catch(() => {}); setGrant(false, null); }
-  const grantLeft = $derived(grantEnds === null ? "" : (() => {
-    const s = Math.max(0, Math.round((grantEnds - now) / 1000));
-    return s >= 60 ? `${Math.ceil(s / 60)} min left` : `${s}s left`;
-  })());
 
   /** Where on screen a desktop pixel is (for the agent's pointer marker). */
   const agentDot = $derived.by(() => {
@@ -540,14 +409,13 @@
     }
   }
 
-  async function mcpDo(p: McpDesktopReq): Promise<Record<string, unknown>> {
-    if (p.op !== "info" && status !== "up") throw new Error(`the desktop is not connected (${status}${message ? ": " + message : ""})`);
+  async function mcpDo(p: McpPaneReq): Promise<Record<string, unknown>> {
     const cv = surface();
     const size = liveSize(cv);
     switch (p.op) {
       case "info": {
         const r = cv?.getBoundingClientRect();
-        return { kind: open.kind, state: status, message: message || undefined, width: size.w, height: size.h,
+        return { kind: open.kind, state: status, message: link.message || undefined, width: size.w, height: size.h,
           view_scale: r && size.w ? +(r.width * (window.devicePixelRatio || 1) / size.w).toFixed(3) : null,
           pointer: agentPtr ?? userPtr, resize_mode: mode, view_only: viewOnly, via: info?.via ?? undefined, ...frameInfo() };
       }
@@ -699,15 +567,8 @@
 
   // ---- tab plumbing (App.svelte treats this like a Terminal)
 
-  /** Moving to another window: drop the connection, keep the session; the new window reconnects. */
-  export async function detach(): Promise<undefined> {
-    handedOff = true;
-    cancelRetry();
-    disconnectClient();
-    return undefined;
-  }
-  /** The move failed: connect again here. */
-  export function undetach() { handedOff = false; connect(); }
+  export async function detach(): Promise<undefined> { link.detach(); return undefined; }
+  export function undetach() { link.undetach(); }
   export function focusTerm() {
     if (open.kind === "vnc") rfb?.focus({ preventScroll: true });
     else paneEl?.focus({ preventScroll: true });
@@ -720,43 +581,25 @@
   $effect(() => { if (active && status === "up") tick().then(focusTerm); });
 
   onMount(async () => {
-    clock = setInterval(() => (now = Date.now()), 1000);
-    unlisten.push(await onDesktopGrant((g) => { if (g.session === open.sid) setGrant(g.granted, g.expires_in_ms); }));
-    unlisten.push(await onMcpDesktop(async (p) => {
-      if (p.session !== open.sid || handedOff) return;
-      try { mcpAnswer(p.req_id, { ok: true, ...(await mcpDo(p)) }); }
-      catch (e) { mcpAnswer(p.req_id, { ok: false, error: e instanceof Error ? e.message : String(e) }); }
-    }));
     if (open.kind === "rdp" && paneEl) {
       unlisten.push(addDropTarget({ zone: "desktop", el: paneEl, hover: (on) => (dropping = on && status === "up"), drop: (paths) => { dropping = false; sendPaths(paths); } }));
     }
     const refocus = () => { if (active && document.hasFocus()) pushClipboard(); };
     window.addEventListener("focus", refocus);
     unlisten.push(() => window.removeEventListener("focus", refocus));
-    connect();
+    link.mount();
   });
 
   onDestroy(() => {
-    destroyed = true;
-    cancelRetry();
-    clearInterval(clock); clearTimeout(grantTimer); clearTimeout(resizeTimer);
-    for (const u of [...unlisten, ...attemptUnlisten]) u();
-    disconnectClient();
-    if (!handedOff) {
-      desktopRevoke(open.sid).catch(() => {});
-      sessionClose(open.sid).catch(() => {});
-    }
+    clearTimeout(resizeTimer);
+    for (const u of unlisten) u();
+    link.destroy();
   });
 </script>
 
-<div class="desk" style:--session-color={color ?? "var(--accent)"}>
-  {#if granted}
-    <div class="agent" role="alert">
-      <span class="tag">AGENT CONTROL</span>
-      <span class="msg">An MCP agent can click and type on this desktop{grantLeft ? ` (${grantLeft})` : " until you revoke it or close the tab"}.</span>
-      <button type="button" class="revoke" onclick={revoke}>Revoke</button>
-    </div>
-  {/if}
+<!-- svelte-ignore a11y_no_static_element_interactions -->
+<div class="desk" style:--session-color={color ?? "var(--accent)"} onkeydown={onButtonKey}>
+  <DeskAgentBar {link} />
   {#if incoming || xfer}
     <div class="xfer" class:err={xfer?.err}>
       {#if incoming}
@@ -781,69 +624,28 @@
     {:else}
       <div class="vnc" bind:this={vncEl} hidden={status !== "up"}></div>
     {/if}
-    {#if agentDot && granted}
+    {#if agentDot && link.granted}
       <div class="agent-ptr" style:left="{agentDot.left}px" style:top="{agentDot.top}px"></div>
     {/if}
     {#if status !== "up"}
       <div class="idle">
         {#if status === "connecting"}<p>Connecting to {info?.host ?? open.host ?? title}{info?.via ? ` via ${info.via}` : ""}…</p>
-        {:else if status === "closed"}<p class="err">{message || "disconnected"}</p>
-          {#if retry}<p class="dim">{retryText(retry, now)} <button type="button" onclick={() => { cancelRetry(); attempts = 0; }}>Cancel</button></p>{/if}
-          <p><button type="button" onclick={reconnect}>{retry ? "Reconnect now" : "Reconnect"}</button></p>
-        {/if}
+        {:else if status === "closed"}<DeskOff {link} {active} onreconnect={reconnect} />
+          {/if}
       </div>
     {/if}
   </div>
 
-  {#if status === "cert" && cert}
-    <div class="prompt">
-      {#if cert.changed}
-        <div class="p-title danger">The certificate of <span class="mono">{cert.host}:{cert.port}</span> CHANGED</div>
-        <div class="p-note">It is not the one you accepted before (<span class="mono">{cert.changed}</span>). Windows hosts renew their own certificate now and then; anything else may mean the connection is being intercepted.</div>
-      {:else}
-        <div class="p-title">New certificate for <span class="mono">{cert.host}:{cert.port}</span></div>
-      {/if}
-      <div class="p-note">{cert.cert.subject}{cert.cert.self_signed ? " (self-signed)" : ` · issued by ${cert.cert.issuer}`}
-        {#if cert.cert.not_after} · valid until {new Date(cert.cert.not_after * 1000).toLocaleDateString()}{#if cert.cert.not_after * 1000 < Date.now()} <span class="err">(expired)</span>{/if}{/if}</div>
-      <div class="p-fp mono">SHA-256 {cert.cert.fingerprint}</div>
-      <div class="p-btns">
-        {#if certAnswered}<span class="dim">…</span>{/if}
-        <button type="button" disabled={certAnswered} onclick={() => answerCert(false)}>Reject</button>
-        <button type="button" class="primary" disabled={certAnswered} onclick={() => answerCert(true)}>{cert.changed ? "Replace & connect" : "Accept & save"}</button>
-      </div>
-    </div>
-  {/if}
-  {#if status === "hostkey" && hostkey}
-    <div class="prompt">
-      <div class="p-title">Unknown host key for the jump host <span class="mono">{hostkey.host}:{hostkey.port}</span></div>
-      <div class="p-fp mono">{hostkey.key_type} {hostkey.fingerprint}</div>
-      <div class="p-btns">
-        <button type="button" onclick={() => answerHostKey(false)}>Reject</button>
-        <button type="button" class="primary" onclick={() => answerHostKey(true)}>Accept &amp; save</button>
-      </div>
-    </div>
-  {/if}
-  {#if status === "auth"}
-    <form class="auth" onsubmit={submitAuth}>
-      <input class="user" placeholder={open.kind === "rdp" ? "user or DOMAIN\\user" : "user (if the server asks)"} bind:value={authUser} autocomplete="off" spellcheck="false" />
-      <span class="who">@{info?.host ?? open.host ?? title}</span>
-      <input type="password" placeholder="Password" bind:value={authPw} bind:this={pwEl} autocomplete="off" spellcheck="false" />
-      {#if open.nodeId}
-        <label class="save"><input type="checkbox" checked={saveAs !== ""} onchange={(e) => (saveAs = e.currentTarget.checked ? defaultSaveName() : "")} /> save to vault as</label>
-        <input class="name" placeholder="name" bind:value={saveAs} disabled={saveAs === ""} spellcheck="false" />
-      {/if}
-      <button type="submit" disabled={!authPw}>Connect</button>
-      {#if authError}<span class="err">{authError}</span>{/if}
-    </form>
-  {/if}
+  <DeskPrompts {link} {title} />
 
   <div class="status" class:up={status === "up"} class:closed={status === "closed"}>
     <span class="dot"></span>
     <span>{open.kind.toUpperCase()} {info ? `${info.host}:${info.port}` : open.host ?? ""}{info?.via ? ` via ${info.via}` : ""}</span>
     {#if status === "up" && desk.w}<span class="dim">{desk.w}×{desk.h}{mode === "dynamic" && open.kind === "rdp" ? " · follows the pane" : ""}{viewOnly ? " · view only" : ""}</span>{/if}
-    {#if status === "up" && message}<span class="dim">{message}</span>{/if}
+    {#if status === "up" && link.message}<span class="dim">{link.message}</span>{/if}
     {#if status === "up" && drivesNote}<span class="dim" class:drv-err={!drivesNote.ok} title={drivesNote.text}>{drivesNote.text}</span>{/if}
     <McpChip session={open.sid} />
+    <ClaimsChip />
     <span class="spacer"></span>
     {#if status === "up"}
       {#if mode !== "fixed"}
@@ -852,9 +654,10 @@
       {#if open.kind === "rdp" && ft}<button type="button" onclick={pickAndSend} title="Put local files on the remote clipboard, then paste them in the remote desktop (or drop files onto it)">Send files…</button>{/if}
       {#if !viewOnly}<button type="button" onclick={sendCtrlAltDel} title="Send Ctrl+Alt+Del to the remote desktop">Ctrl+Alt+Del</button>{/if}
     {/if}
-    {#if status === "up" || status === "connecting" || status === "closed"}
-      <button type="button" onclick={reconnect} title="Drop the connection and connect again">Reconnect</button>
+    {#if !link.off}
+      <button type="button" class="conn" onclick={disconnect} title="End the connection and leave the tab open">Disconnect</button>
     {/if}
+    <button type="button" class="conn" onclick={reconnect} title="Drop the connection and connect again">Reconnect</button>
   </div>
 </div>
 
@@ -866,28 +669,8 @@
   canvas { display: block; flex: none; touch-action: none; }
   .vnc { flex: 1; min-width: 0; min-height: 0; }
   .idle { margin: auto; text-align: center; color: var(--fg-dim); font-size: 13px; }
-  .idle .err { color: var(--danger); max-width: 70ch; }
-  .agent { display: flex; align-items: center; gap: 8px; padding: 5px 10px; background: color-mix(in srgb, var(--danger) 22%, var(--bg-raised)); border-bottom: 2px solid var(--danger); font-size: 12px; color: var(--fg); }
-  .agent .tag { font-weight: 700; color: var(--danger); letter-spacing: .04em; }
-  .agent .msg { margin-right: auto; }
-  .agent .revoke { border-color: var(--danger); color: var(--fg); }
   .agent-ptr { position: absolute; width: 18px; height: 18px; margin: -9px 0 0 -9px; border: 2px solid var(--danger); border-radius: 50%; box-shadow: 0 0 0 2px var(--term-bg); pointer-events: none; z-index: 3; }
-  .prompt { padding: 8px 10px; background: var(--bg-raised); border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
-  .p-title { color: var(--fg); font-weight: 600; }
-  .p-title.danger { color: var(--danger); }
-  .p-fp { color: var(--warn); font-size: 12px; word-break: break-all; }
-  .p-note { color: var(--fg-dim); }
-  .p-btns { display: flex; gap: 6px; justify-content: flex-end; align-items: center; }
-  .auth { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 8px; background: var(--bg-raised); border-top: 1px solid var(--line); }
-  .auth .who { font-family: var(--font-mono); color: var(--fg-dim); margin-left: -4px; }
-  .auth input[type="password"] { width: 180px; font-family: var(--font-mono); }
-  .auth .user { width: 170px; font-family: var(--font-mono); }
-  .auth .save { display: flex; align-items: center; gap: 4px; color: var(--fg-dim); }
-  .auth .name { width: 160px; font-family: var(--font-mono); }
-  .auth .name:disabled { opacity: .4; }
-  .err { color: var(--danger); }
   .dim { color: var(--fg-dim); }
-  .mono { font-family: var(--font-mono); }
   .primary { border-color: var(--accent); }
   .status { font-size: 11px; color: var(--fg-dim); padding: 2px 8px; border-top: 1px solid var(--line); display: flex; align-items: center; gap: 8px; }
   .status .spacer { flex: 1; }
@@ -898,6 +681,7 @@
   .screen.dropping { box-shadow: inset 0 0 0 3px var(--accent); }
   .status .drv-err { color: var(--warn); }
   .status button { padding: 0 8px; font-size: 11px; }
+  .status .conn { color: var(--fg); }
   .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--fg-dim); }
   .up .dot { background: var(--ok); } .closed .dot { background: var(--danger); }
 </style>

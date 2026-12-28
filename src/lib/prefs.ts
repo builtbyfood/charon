@@ -18,6 +18,8 @@ export interface Prefs {
   copyOnSelect: boolean;
   /** The flag picker popup (profile flags.enabled). */
   flagPicker: boolean;
+  /** Typing into a tab an MCP client holds (profile agents.claimed_input). */
+  claimedInput: "block" | "warn" | "allow";
   ctrlCCopiesWhenSelected: boolean;
   middleClickPaste: boolean;
   /** "moba": right-click copies the selection or pastes; Shift+right-click opens the menu. "menu": always the menu. */
@@ -66,6 +68,7 @@ export const DEFAULTS: Prefs = {
   rendererSetting: "auto",
   copyOnSelect: true,
   flagPicker: true,
+  claimedInput: "block",
   ctrlCCopiesWhenSelected: true,
   middleClickPaste: true,
   rightClick: "moba",
@@ -92,6 +95,7 @@ export function prefsFromProfile(p: Profile): Prefs {
     rendererSetting: rendererSetting(p.appearance.renderer),
     copyOnSelect: p.terminal.copy_on_select !== false,
     flagPicker: p.flags?.enabled !== false,
+    claimedInput: p.agents?.claimed_input === "warn" || p.agents?.claimed_input === "allow" ? p.agents.claimed_input : "block",
     ctrlCCopiesWhenSelected: p.terminal.ctrl_c_copies_when_selected !== false,
     middleClickPaste: p.terminal.middle_click_paste !== false,
     rightClick: p.terminal.right_click === "menu" ? "menu" : "moba",

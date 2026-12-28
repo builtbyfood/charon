@@ -52,6 +52,65 @@ move fails, `undetach` releases the hold and the tab stays. Dragging uses pointe
 events, not HTML5 drag-and-drop: the native file-drop handler turns that off in
 the webview on Windows.
 
+## Disconnect on terminal tabs
+
+SSH, serial and local tabs (`Terminal.svelte`) end their session and stay, as desktop tabs
+do (`DeskLink`, below). `disconnect()` takes the session id away at once, so no input route
+has anywhere to write to, drops what waited (`forgetInput`), and calls `session_disconnect`:
+`session_close` plus a mark in `useroff.rs`. Every connect has a turn number; one that a
+Disconnect, Reconnect or closed tab overtook changes nothing any more.
+
+- `UserOff` (pure) ends the connect under way (`unless_off` drops the future and with it the
+  sockets), keeps a host key question from being asked, and `SessionManager::admit` refuses a
+  session that came up at that moment. Session ids are never used twice, so a mark stays.
+- MCP: `tools::call` refuses a marked session before any tier or approval; a call that was
+  running gets the same answer (`useroff::explain`).
+- `termoff.ts` leaves the alternate screen and resets the modes the program had set.
+- `off` in the tab's `open` is saved with the open tabs and travels with a moved tab.
+- Reconnect waits for the old session's end: `SerialSession::close` returns once both halves
+  of the port are closed.
+
+## Changing a connection's type
+
+Saving a node under its id with another `kind` is all the store needs, and the format is the
+same as before. The rest is about what the old type leaves behind:
+
+- `changetype.ts` (pure) works on the open form: the port, credential, tier and sudo switch are
+  worked out from what the user last typed (`switchType`), all other fields stay in the form,
+  and `settingsFromForm` saves those the type uses. `dropped` compares the two for the note.
+- `jump_host` names a node by name or host and matches SSH nodes only. Without the block a
+  bastion made into another type would turn its name into a literal address, with the target's
+  login sent there.
+- `settings_for` (`commands.rs`) refuses to open a node as a type it no longer has
+  (`type_changed`), so neither an automatic retry nor a login prompt of an old tab uses the new
+  type's port and login. On the user's Reconnect the pane calls `onretype`, and `App.svelte`
+  puts a new tab with new ids in its place: no agent control, claim or broadcast tick goes along.
+- `Store::retyped`: a session that runs as the former type has the `read` tier, and
+  `open_connection` doesn't take such a tab for the console.
+- Accepted certificates stay keyed by host and port, for all types, as before.
+
+## MCP port and token
+
+`mcp/steady.rs` (no Tauri) keeps both; `mcp::start` ties them to the app.
+
+- **Port**: `mcp.port`, chosen once from 20000-29999, below the ranges that Windows and Linux
+  use for outgoing connections and Hyper-V reserves. Taken: 5 s of retries, then a temporary
+  port for this run; the saved one stays saved. `mcp.enabled`, `port` and `new_token_at_start`
+  are changed by the `mcp_*` commands only; `save_profile` keeps the backend's values.
+- **Token**: `mcp-token.json`, written with `write_private` beside and renamed, and written again
+  at each start (a copied folder loses the protection). No protection = not saved. A port
+  changed while the old one was taken gets a new token, so that two copies of one data folder
+  part for good. Until then both hold the same token: a client can't tell them apart.
+- **Endpoint** (`mcp-endpoint.json`, port + token + pid): where stdio finds the server of the
+  moment. `mcp/owner.rs` asks the system who listens on the port (nothing is sent to it); the
+  proxy hands over the token only if that is the pid in the file. A second Charon on the same
+  data folder leaves the first one's file alone.
+- **Server** (`http.rs`): one token for its life. A new token or port is a new server; the old
+  one closes its connections and frees the port before the next binds. The listener is a std
+  one, whose handle isn't inherited by programs Charon starts.
+- Not kept across a restart: approvals, desktop grants, claims. A client's old
+  `Mcp-Session-Id` is accepted, as before.
+
 ## Linux (WebKitGTK) workarounds
 
 - `WEBKIT_DISABLE_DMABUF_RENDERER=1` is set before the webview starts unless the
@@ -106,7 +165,7 @@ One SSH connection carries several channels; which one a feature uses matters.
 Saves on every backend are atomic (temp file, rename) and restore the original's
 owner and mode afterwards: chown first, then chmod, since chown clears setuid.
 
-## Desktop tabs (RDP / VNC, Round 4)
+## Desktop tabs (RDP / VNC)
 
 The desktop client runs in the webview (IronRDP's wasm backend, noVNC) and draws
 on a canvas; Rust supplies the network path. `desktop_connect` resolves the node
@@ -146,8 +205,66 @@ asked on `ssh:hostkey:{id}`). The certificate check (`PromptCert`) is TOFU in
   on its own thread, and its answers go to the server between whole client PDUs.
 - **Reconnect**: the tab retries an unexpected drop 5 times with backoff
   (`autoreconnect.ts`); a logoff or admin disconnect ends cleanly.
+- **Disconnect**: the user ends the connection and keeps the tab (`desktop_disconnect`,
+  `DeskLink.disconnect`). `desktop/tabs.rs` keeps agents out until the user connects
+  it again; `off` in the saved tab keeps it so across restarts.
 
-## Port forwards (Round 6)
+## iLO consoles
+
+An `ilo` tab shows the iLO's own HTML5 console page in a frame (`ConsolePane`). The page
+comes through a proxy that Charon runs for that tab alone (`bridge/web.rs`), on
+127.0.0.1, at `http://<secret>.localhost:<port>`; any other host name gets 403. It
+reaches one server only, through the same `Dial` and `CertCheck` as RDP and VNC.
+
+- **Login** happens in Rust (Redfish). The page gets a random stand-in for the session
+  key; the proxy swaps the real one in on the way out and takes it out of replies. The
+  session is deleted when the tab closes, connects again, or Charon quits
+  (`desktop/consoles.rs` keeps the list).
+- **Page script** (`web/shim.js`, ahead of the page's own): cookies, the wss→ws change,
+  screenshots and key signals. It talks to the tab by `postMessage`; `consolemsg.ts`
+  accepts only that frame on that origin. The page has no Tauri permissions.
+- **Keys** (`web/keys.rs`): one sender per console socket turns the page's "these keys are
+  down" reports into short taps (*steady keys*), so a late key-up can't make the server
+  repeat a key. Send text and `desktop_type`/`desktop_key` use the same sender with
+  `web/hid.rs` (characters to USB keys).
+- **Vendor**: everything HPE is in `web/ilo.rs` behind the `Vendor` trait.
+
+- **Which iLO, and how far it got**: `web/steps.rs` (codes) and `consolesteps.ts` (words, the
+  list in the tab). An iLO that isn't a 5 or 6 is view-only in the proxy until the user
+  allows typing (`Console::allow_input`, `desktop_allow_typing`; no MCP tool leads there).
+- **Opened by an agent**: `mcp/opentools.rs` (`open_connection`, `close_connection`, written
+  against a `Host` trait, tests in `opentools_tests.rs`) decides by `desktop/tabs.rs`, the
+  list of every desktop tab: `DeskLink` reports each change of state with
+  `desktop_tab_state`. A new tab comes through `mcp:open_desktop` (App, main window), an
+  agent's own is disconnected and connected again by `mcp:desktop` ops in `DeskLink`.
+
+`desklink.svelte.ts`, `DeskPrompts` and `DeskAgentBar` are shared by both panes.
+
+## Session claims
+
+An MCP client marks the sessions it is using.
+
+- **Core** (`mcp/claims.rs`, pure, tests in `claims_tests.rs`): held and auto
+  claims, TTL (renewed by every call on the session), the "reclaimed by user"
+  flag, release per client, and `pick_local` for `acquire_local`.
+- **Clients**: `initialize` registers a client and answers with `Mcp-Session-Id`
+  (`McpState::register_client`); requests resolve a `Caller` from it; `DELETE`
+  ends the client and its claims. The stdio shim carries the id and sends the
+  DELETE on EOF.
+- **Tools** (`mcp/claimtools.rs`): `claim_session`, `release_session`,
+  `acquire_local` (opens a tab through `mcp:open_local`, answered by App).
+  `tools.rs`: `list_sessions.claimed_by`; `run_command` refuses other clients'
+  sessions, skips the typing guard for the holder, auto-claims for the command.
+- **Events**: every change emits `mcp:claims` (the full list); commands
+  `mcp_claims`, `mcp_claim_release` (take over / release all). Claude Code
+  terminal tabs: `agent_terminal_tab` maps the agent to its session; its hooks
+  claim/release (`agents/app.rs::own_tab_claim`).
+- **UI**: `claims.svelte.ts` (live list, tab titles), `claims.ts` (pure:
+  input/paste/broadcast decisions, texts), `McpBar.svelte` (the claim bar),
+  `ClaimsChip.svelte`, the keyboard/paste guard in `Terminal.svelte`, tab prefix
+  and broadcast skip in `App.svelte`, the list in `AgentsPanel.svelte`.
+
+## Port forwards
 
 `Settings.forwards` on SSH nodes and folders (merged by id, `forwards_off` to
 switch inherited ones off; `forwards::merge`, mirrored in `tree.ts`).
@@ -167,9 +284,9 @@ switch inherited ones off; `forwards::merge`, mirrored in `tree.ts`).
   `forwards_list`), the sidebar ⇄ badge, quick-connect flags.
 - **MCP** (`mcp/forwards.rs`): `list_forwards`, `open_forward`, `close_forward`.
 
-## Claude Code sessions (Agents, Round 5)
+## Claude Code sessions (Agents)
 
-Behind profile `agents.enabled` (docs/ROUND5.md). Only Claude Code's public
+Behind profile `agents.enabled`. Only Claude Code's public
 surfaces are used: the CLI, the transcripts, hooks.
 
 - **Listing** (`agents/host.rs`): `~/.claude/projects/*/<uuid>.jsonl`, the head and
@@ -215,7 +332,7 @@ only the fields the user typed. The backend merges them into the stored secret
 
 ## Phases
 
-### 1 — Terminal + connections (Round 1, shipped)
+### 1 — Terminal + connections (shipped)
 - [x] Tauri 2 project, portable-mode detection, CI matrix
 - [x] Connection tree model with folder inheritance (`connections.rs`)
 - [x] SSH session over russh with password/key auth (`ssh/`), jump hosts, host keys
@@ -241,10 +358,10 @@ only the fields the user typed. The backend merges them into the stored secret
   time). The gutter is a status-bar switch saved as `terminal.timestamps`.
 - [x] Tabs: reorder by dragging, tear off into a window, drop on another window
   (see "Windows and moving tabs").
-- [x] SFTP/local file pane (R2-2), Monaco editor tab with remote round-trip (R2-3)
+- [x] SFTP/local file pane, Monaco editor tab with remote round-trip
 
-### 3 — MCP server (R2-4, shipped)
-- [x] JSON-RPC 2.0 MCP server, HTTP on `127.0.0.1:<port>` with per-launch bearer
+### 3 — MCP server (shipped)
+- [x] JSON-RPC 2.0 MCP server, HTTP on `127.0.0.1:<port>` with a bearer
   token + a `--mcp-stdio` proxy (implemented directly, not via rmcp, which had
   moved 0.x→3.x and could not be validated here without a client)
 - [x] Tools: `list_sessions`, `list_connections`, `get_connection`,
@@ -258,7 +375,7 @@ only the fields the user typed. The backend merges them into the stored secret
   Settings → MCP shows both. Commands are logged verbatim, so a secret typed into
   one ends up in the log.
 
-### 4 — Docs and tips (R2-5, shipped)
+### 4 — Docs and tips (shipped)
 - [x] Bundled tldr-pages (embedded, served over IPC; `tldr_update` refreshes into
   the data dir), remote `man` fetched over its own exec channel on the session
 - [x] Sidebar Docs tab shows tldr for the command being typed (OSC 133 input),
@@ -267,4 +384,4 @@ only the fields the user typed. The backend merges them into the stored secret
 
 ### Later
 - X11 helper on Windows, session recording/replay, team-shared connection trees.
-  (RDP/VNC in a tab shipped in Round 4, see above.)
+  (RDP/VNC in a tab shipped, see above.)

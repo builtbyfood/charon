@@ -6,14 +6,18 @@
 //! - `Grants`: MCP desktop control, granted per session for a while (R4-5).
 //! - `parse_combo` / `always_asks`: `desktop_key` combos and the ones that always
 //!   need the user, whatever the tier.
+//! - `consoles`: the open web consoles (iLO tabs, Round 8).
+//! - `tabs`: every desktop tab's state, who opened it and who disconnected it.
 //! - `DesktopSession`: the `Session` an RDP/VNC tab registers, so MCP and the tab
 //!   machinery see it like any other session (it has no terminal).
 //!
 //! Pure and Tauri-free (unit tests construct all of it); `open.rs` wires it to the app.
 
+pub mod consoles;
 pub mod drives;
 pub mod files;
 pub mod open;
+pub mod tabs;
 
 use anyhow::{anyhow, bail, Result};
 use async_trait::async_trait;
@@ -44,6 +48,18 @@ pub struct DesktopSettings {
     /// list on a node turns a folder's shares off).
     #[serde(default)]
     pub drives: Option<Vec<drives::DriveShare>>,
+    /// iLO: send typed keys as short taps (`bridge/web/keys.rs`); unset = on.
+    #[serde(default)]
+    pub steady_keys: Option<bool>,
+    /// iLO: how long a tap holds its key, in ms (unset = 10; 0 = down and up together).
+    #[serde(default)]
+    pub key_hold_ms: Option<u16>,
+    /// iLO, Send text: the pause after each key, in ms (unset = 15).
+    #[serde(default)]
+    pub key_delay_ms: Option<u16>,
+    /// iLO, Send text: the keyboard layout set on the server ("us", "uk"; unset = us).
+    #[serde(default)]
+    pub key_layout: Option<String>,
 }
 
 impl DesktopSettings {
@@ -60,6 +76,10 @@ impl DesktopSettings {
             height: pick!(height),
             view_only: pick!(view_only),
             drives: pick!(drives),
+            steady_keys: pick!(steady_keys),
+            key_hold_ms: pick!(key_hold_ms),
+            key_delay_ms: pick!(key_delay_ms),
+            key_layout: pick!(key_layout),
         }
     }
 }
@@ -79,11 +99,16 @@ pub fn merge(
 
 /// The default port for a desktop kind.
 pub fn default_port(kind: &str) -> u16 {
-    if kind == "vnc" {
-        5900
-    } else {
-        3389
+    match kind {
+        "vnc" => 5900,
+        "ilo" => 443,
+        _ => 3389,
     }
+}
+
+/// Session kinds that show a desktop and have no shell (`desktop_*` tools, no claims).
+pub fn is_desktop(kind: &str) -> bool {
+    matches!(kind, "rdp" | "vnc" | "ilo")
 }
 
 // ------------------------------------------------------------------ certificates
@@ -467,6 +492,40 @@ mod tests {
         assert_eq!(eff.resize.as_deref(), Some("dynamic"));
         assert_eq!(merge(&None, &None), None);
         assert_eq!(merge(&folder, &None), folder);
+    }
+
+    #[test]
+    fn kinds_and_ports() {
+        assert_eq!(["rdp", "vnc", "ilo"].map(default_port), [3389, 5900, 443]);
+        assert!(["rdp", "vnc", "ilo"].iter().all(|k| is_desktop(k)));
+        assert!(!is_desktop("ssh"));
+    }
+
+    /// The console page runs in a frame of the app's own window. It must not be able to
+    /// call Charon: Tauri refuses commands from any origin that is not the app's unless a
+    /// capability lists it under `remote`.
+    #[test]
+    fn no_page_from_elsewhere_has_permissions() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut seen = 0;
+        for f in std::fs::read_dir(root.join("capabilities")).unwrap() {
+            let v: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(f.unwrap().path()).unwrap()).unwrap();
+            assert!(v.get("remote").is_none(), "{v}");
+            seen += 1;
+        }
+        assert!(seen > 0);
+        let conf: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join("tauri.conf.json")).unwrap()).unwrap();
+        assert!(conf["app"]["security"].get("capabilities").is_none());
+        // Frames: the loopback consoles only. A page's host name is 32 hex digits, so it
+        // can't be one of the names Tauri takes for the app itself (tauri, ipc, asset).
+        let csp = conf["app"]["security"]["csp"].as_str().unwrap();
+        let frame = csp
+            .split(';')
+            .find_map(|d| d.trim().strip_prefix("frame-src "))
+            .unwrap();
+        assert_eq!(frame, "http://*.localhost:*");
     }
 
     #[test]

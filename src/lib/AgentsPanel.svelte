@@ -8,6 +8,11 @@
     type AgentsListing, type AgentStartOpts, type PermissionMode } from "./api";
   import { groupSessions, badgeText, fmtAgo, wantsUser, CHEAPEST_MODEL, type AgentRow } from "./agentlist";
   import { fmtCost } from "./agentchat";
+  import { claimsLive } from "./claims.svelte";
+  import { byClient, sinceText } from "./claims";
+  import { mcpClaimRelease } from "./api";
+  // Sessions MCP clients hold now, under the client holding them.
+  const claimGroups = $derived(byClient(claimsLive.list));
 
   let { onheadless, onwatch, onterminal, onshow, onattention }: {
     /** Open an Agent tab running `opts` (a new or resumed headless session). */
@@ -125,6 +130,21 @@
     <p class="warn">Claude Code (<span class="mono">claude</span>) was not found on PATH. Install it (<span class="mono">npm i -g @anthropic-ai/claude-code</span> or the native installer), or set its path in Settings → Agents. Past sessions are still listed.</p>
   {/if}
   {#if error}<p class="err">{error}</p>{/if}
+  {#if claimGroups.length}
+    <div class="claims">
+      <div class="chead">In use by agents</div>
+      {#each claimGroups as g (g.client)}
+        <div class="cclient">⚙ {g.client}</div>
+        {#each g.claims as c (c.session)}
+          <div class="crow">
+            <button type="button" class="ctab" onclick={() => claimsLive.show?.(c.session)} title="Show this tab">{claimsLive.titles[c.session] ?? `session ${c.session.slice(0, 8)}`}</button>
+            <span class="dim">{c.label ? `${c.label} · ` : ""}since {sinceText(c.since)}</span>
+            {#if !c.own_tab}<button type="button" class="small" onclick={() => mcpClaimRelease(c.session).catch(() => {})} title="Take it back: the agent's next command there fails">Release</button>{/if}
+          </div>
+        {/each}
+      {/each}
+    </div>
+  {/if}
   <input class="filter" placeholder="Filter sessions" bind:value={filter} spellcheck="false" />
   <div class="list">
     {#if listing && groups.length === 0}
@@ -218,6 +238,12 @@
   .bill { margin: 0; font-size: 11px; color: var(--fg-dim); }
   .ver { padding: 0 8px; color: var(--fg-dim); font-size: 11px; }
   .filter { margin: 4px 8px; }
+  .claims { margin: 4px 8px; padding: 4px 6px; border: 1px solid var(--mcp); border-radius: 4px; }
+  .chead { font-weight: 600; font-size: 11px; color: var(--fg-dim); }
+  .cclient { font-weight: 600; margin-top: 2px; }
+  .crow { display: flex; align-items: center; gap: 6px; padding-left: 12px; }
+  .ctab { border: none; background: none; color: var(--fg); padding: 0; text-decoration: underline; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .crow .dim { flex: 1; color: var(--fg-dim); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .list { flex: 1; overflow: auto; min-height: 0; padding: 0 4px 6px; }
   .proj { display: flex; align-items: center; gap: 4px; margin-top: 6px; }
   .pname { flex: 1; text-align: left; border: none; background: none; color: var(--fg); font-weight: 600; padding: 2px 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

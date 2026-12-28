@@ -26,6 +26,10 @@ pub struct LiveRow {
     /// The last tool a terminal session used ("Bash: ls"), from its hooks.
     pub activity: Option<String>,
     pub started_ms: u64,
+    /// Terminal sessions: the Charon session of the tab it runs in (claimed for
+    /// Claude Code while the session lives, `mcp::claims`).
+    #[serde(skip)]
+    pub tab: Option<String>,
 }
 
 #[derive(Clone)]
@@ -44,6 +48,8 @@ struct Term {
     activity: Option<String>,
     /// The `--settings` file written for it; removed when the session ends.
     settings: Option<PathBuf>,
+    /// The Charon session of its terminal tab, once the tab has connected.
+    tab: Option<String>,
 }
 
 #[derive(Default)]
@@ -108,12 +114,21 @@ impl Agents {
                 session_id,
                 state: State::Starting,
                 activity: None,
+                tab: None,
                 settings,
             },
         );
     }
 
     /// Forget a terminal session (its tab closed) and remove its settings file.
+    /// The terminal tab running agent `id` connected as Charon session `session`.
+    pub fn set_tab(&self, id: &str, session: &str) -> Option<LiveRow> {
+        let mut map = self.terminals.lock().unwrap();
+        let t = map.get_mut(id)?;
+        t.tab = Some(session.to_string());
+        Some(term_row(t))
+    }
+
     pub fn remove_terminal(&self, id: &str) {
         if let Some(t) = self.terminals.lock().unwrap().remove(id) {
             if let Some(p) = t.settings {
@@ -173,6 +188,7 @@ impl Agents {
                 permission_mode: m.permission_mode.clone(),
                 activity: None,
                 started_ms: m.started_ms,
+                tab: None,
             })
             .collect();
         out.extend(self.terminals.lock().unwrap().values().map(term_row));
@@ -208,6 +224,7 @@ fn term_row(t: &Term) -> LiveRow {
         permission_mode: t.meta.permission_mode.clone(),
         activity: t.activity.clone(),
         started_ms: t.meta.started_ms,
+        tab: t.tab.clone(),
     }
 }
 

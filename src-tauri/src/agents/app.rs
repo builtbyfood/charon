@@ -376,6 +376,7 @@ async fn hook_port(app: &AppHandle, state: &AppState) -> Result<u16> {
         let state = app2.state::<AppState>();
         match state.agents.on_hook(token, &v) {
             Some(row) => {
+                own_tab_claim(&app2, &state, &row, v.get("hook_event_name").and_then(Value::as_str));
                 let _ = app2.emit(STATE_EVENT, json!({ "id": row.id, "state": row.state, "session_id": row.session_id, "activity": row.activity }));
                 crate::session::wake_ui();
                 true
@@ -386,6 +387,54 @@ async fn hook_port(app: &AppHandle, state: &AppState) -> Result<u16> {
     .await?;
     *p = Some(port);
     Ok(port)
+}
+
+/// A Claude Code session Charon started holds its own terminal tab while it
+/// lives (claimed when it starts or takes a prompt, released when it ends), so
+/// that tab shows the claim bar too. Its keys and pastes are never blocked: the
+/// user types Claude's prompts there.
+fn own_tab_claim(app: &AppHandle, state: &AppState, row: &LiveRow, event: Option<&str>) {
+    let Some(tab) = row.tab.as_deref() else {
+        return;
+    };
+    let claims = &state.mcp.claims;
+    let changed = match event {
+        Some("SessionEnd") => claims.release_own(tab),
+        Some("SessionStart" | "UserPromptSubmit") if claims.view(tab).is_none() => {
+            let caller = crate::mcp::claims::Caller {
+                id: format!("hook:{}", row.id),
+                name: "Claude Code".into(),
+            };
+            let label = std::path::Path::new(&row.cwd)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string());
+            claims
+                .claim(
+                    tab,
+                    &caller,
+                    label,
+                    crate::mcp::claims::DEFAULT_TTL,
+                    true,
+                    std::time::Instant::now(),
+                    now_ms(),
+                )
+                .is_ok()
+        }
+        _ => false,
+    };
+    if changed {
+        crate::mcp::claims_changed(app, &state.mcp);
+    }
+}
+
+/// The terminal tab of agent `agent_id` connected as session `session`.
+pub fn terminal_tab(app: &AppHandle, state: &AppState, agent_id: &str, session: &str) {
+    if let Some(row) = state.agents.set_tab(agent_id, session) {
+        // Already running (the tab reconnected): claim it now.
+        if row.state != State::Starting && row.state != State::Stopped {
+            own_tab_claim(app, state, &row, Some("SessionStart"));
+        }
+    }
 }
 
 /// Prepare an interactive session in a terminal tab: its hook settings file,

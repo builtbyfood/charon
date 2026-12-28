@@ -25,7 +25,7 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 
 use channel::Cmd;
 use connect::Handler;
-pub use connect::{RawShell, Tunnel};
+pub use connect::{RawShell, Tunnel, TunnelHops};
 
 pub struct SshParams {
     pub host: String,
@@ -304,21 +304,29 @@ impl Session for SshSession {
 
     async fn close(&self) -> Result<()> {
         let _ = self.tx.send(Cmd::Close).await;
-        let r = self
-            .handle
-            .lock()
-            .await
-            .disconnect(Disconnect::ByApplication, "bye", "en")
-            .await;
-        // Tear the tunnel down innermost first.
-        for h in self.jumps.lock().await.drain(..).rev() {
-            let _ = h.disconnect(Disconnect::ByApplication, "bye", "en").await;
-        }
-        r?;
-        Ok(())
+        hang_up(&self.handle, &self.jumps).await
     }
 }
 
+/// Say goodbye to the target, then to the jump hosts: the tunnel innermost first.
+async fn hang_up<H: russh::client::Handler>(
+    handle: &Mutex<Handle<H>>,
+    jumps: &Mutex<Vec<Handle<H>>>,
+) -> Result<()> {
+    let r = handle
+        .lock()
+        .await
+        .disconnect(Disconnect::ByApplication, "bye", "en")
+        .await;
+    for h in jumps.lock().await.drain(..).rev() {
+        let _ = h.disconnect(Disconnect::ByApplication, "bye", "en").await;
+    }
+    r?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod close_tests;
 #[cfg(test)]
 mod e2e;
 

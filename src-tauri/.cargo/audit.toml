@@ -1,5 +1,5 @@
 # cargo audit: advisories that do not apply to Charon, with the reason.
-# Everything else stays visible until fixed (see docs/REVIEW-0.3.md, S1).
+# Everything else stays visible until fixed.
 [advisories]
 ignore = [
   # zip 2.x: all four are in ZipArchive::extract / ZipStreamReader::extract

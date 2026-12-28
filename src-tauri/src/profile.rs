@@ -84,11 +84,22 @@ section!(Ssh {
 
 section!(Mcp {
     enabled: bool = false,
-    /// TCP port for the HTTP transport; 0 = pick a free one.
+    /// TCP port for the HTTP transport; 0 = none yet: chosen and saved at the first start.
     port: u16 = 0,
+    /// A new token at every start, instead of one that stays until it is regenerated.
+    new_token_at_start: bool = false,
     /// Tier for sessions with no saved node: "read" | "exec-approve" | "trusted".
     default_tier: String = "read".into(),
 });
+
+impl Mcp {
+    /// The settings that only the MCP commands change, from `current`.
+    pub fn keep_server_settings(&mut self, current: &Mcp) {
+        self.enabled = current.enabled;
+        self.port = current.port;
+        self.new_token_at_start = current.new_token_at_start;
+    }
+}
 
 section!(Files {
     /// The file pane opens with every SSH / local tab (Ctrl+Shift+E toggles).
@@ -178,6 +189,10 @@ section!(Agents {
     /// into a shell, and writes outside the project folder ask every time, even
     /// when a session allow would cover them.
     always_ask: bool = true,
+    /// Typing into a tab an MCP client holds (claim_session / acquire_local):
+    /// "block" (first key shows Take over / Watch only, nothing is sent), "warn"
+    /// (sent, with a note) or "allow". Pastes and broadcast are refused regardless.
+    claimed_input: String = "block".into(),
 });
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -1,4 +1,5 @@
 // Typed wrappers around Tauri commands so the rest of the UI never spells command names.
+import type { StepEvent } from "./consolesteps";
 import { invoke, Channel } from "@tauri-apps/api/core";
 import { listen, emit, emitTo, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
@@ -6,8 +7,8 @@ import { OrderedWriter } from "./writeq";
 import type { McpCallEvent } from "./mcpactivity";
 import { b64utf8, type LocalEntry } from "./rdpfiles";
 
-export type Kind = "folder" | "ssh" | "serial" | "local" | "rdp" | "vnc";
-export const isDesktopKind = (k: string | undefined | null): k is "rdp" | "vnc" => k === "rdp" || k === "vnc";
+import type { Kind } from "./kinds";
+export { isDesktopKind, type Kind } from "./kinds";
 
 export interface Settings {
   host?: string; port?: number; user?: string; credential?: string;
@@ -23,7 +24,7 @@ export interface Settings {
   serial?: SerialSettings;
   /** Terminal font for this connection (inherits through folders; unset = the profile's). */
   font?: string; font_size?: number;
-  /** RDP/VNC nodes (inherits per field). */
+  /** RDP/VNC/iLO nodes (inherits per field). */
   desktop?: DesktopSettings;
   /** SSH port forwards (Round 6); merged with the folder's by id. */
   forwards?: Forward[];
@@ -68,7 +69,15 @@ export interface DesktopSettings {
   domain?: string; resize?: ResizeMode; width?: number; height?: number; view_only?: boolean;
   /** RDP shared folders; a whole list, inherited as one (an empty list = none). */
   drives?: DriveShare[];
+  /** iLO: send typed keys as short taps, so a late key-up can't repeat them (unset = on). */
+  steady_keys?: boolean;
+  /** iLO: how long a tap holds its key, ms (unset = 10). */
+  key_hold_ms?: number;
+  /** iLO, Send text: the pause after each key, ms (unset = 15), and the server's keyboard layout (unset = us). */
+  key_delay_ms?: number;
+  key_layout?: KeyLayout;
 }
+export type KeyLayout = "us" | "uk";
 
 export interface SerialSettings {
   port?: string; baud?: number; data_bits?: 5 | 6 | 7 | 8; parity?: "none" | "odd" | "even"; stop_bits?: 1 | 2;
@@ -102,8 +111,9 @@ export interface Profile {
   clipboard: { strip_zero_width: boolean; nbsp_to_space: boolean; smart_quotes_to_ascii: boolean; trim_trailing_whitespace: boolean; crlf_to_lf: boolean; [k: string]: unknown };
   commands: { mark_gutter: boolean; tint_failed_commands: boolean; jump_keys: string[]; [k: string]: unknown };
   ssh: { keepalive_seconds: number; [k: string]: unknown };
+  /** `enabled`, `port`, `new_token_at_start`: only the MCP commands change them (save_profile keeps them). */
   mcp: { enabled: boolean; port: number; default_tier: "read" | "exec-approve" | "trusted" | string; overlay?: boolean; [k: string]: unknown };
-  agents?: { enabled?: boolean; claude_path?: string; [k: string]: unknown };
+  agents?: { enabled?: boolean; claude_path?: string; claimed_input?: "block" | "warn" | "allow" | string; [k: string]: unknown };
   flags?: { enabled?: boolean; [k: string]: unknown };
   ui: { sidebar_width: number; restore_tabs?: boolean; [k: string]: unknown };
   [k: string]: unknown;
@@ -119,12 +129,12 @@ export const listConnections = () => invoke<Node[]>("list_connections");
 export const saveConnection = (node: Node) => invoke<void>("save_connection", { node });
 export const deleteConnection = (id: string) => invoke<void>("delete_connection", { id });
 
-/** Set `settings.credential` on a saved node without the caller holding the tree. */
 /** Point a saved connection at a vault credential; `user`, when given, is stored
- *  with it (the name typed at the login prompt, which the credential goes with). */
-export async function linkCredential(nodeId: string, credential: string | undefined, user?: string): Promise<void> {
+ *  with it (the name typed at the login prompt, which the credential goes with).
+ *  `kind` = the asking tab's type: nothing is saved if the connection has another by now. */
+export async function linkCredential(nodeId: string, kind: Kind, credential: string | undefined, user?: string): Promise<void> {
   const n = (await listConnections()).find((x) => x.id === nodeId);
-  if (!n) return;
+  if (n?.kind !== kind) return;
   await saveConnection({ ...n, settings: { ...n.settings, credential, ...(user ? { user } : {}) } });
 }
 
@@ -190,7 +200,13 @@ export interface HostKeyChanged {
   /** true: the stale line is in Charon's own known_hosts and `hostkeyForget` can drop it. */
   own: boolean;
 }
-export interface OpenError { kind: "need_credential" | "hostkey_changed" | "error"; message: string; hostkey?: HostKeyChanged; user?: string }
+/** The RefusalCodes: why an iLO refused (src-tauri/src/bridge/web.rs, ErrorKind). */
+export interface OpenError {
+  /** type_changed: the saved connection is of another type now than this tab. */
+  kind: "need_credential" | "hostkey_changed" | "type_changed" | "error" | RefusalCode;
+  message: string; hostkey?: HostKeyChanged; user?: string;
+}
+export type RefusalCode = "wrong_password" | "no_licence" | "no_privilege" | "console_disabled" | "in_use" | "too_many_sessions" | "page_failed" | "other_format";
 export const hostkeyForget = (host: string, port: number) => invoke<number>("hostkey_forget", { host, port });
 /** The OpenSSH command that removes a host from ~/.ssh/known_hosts. */
 export const sshKeygenRemove = (host: string, port: number) =>
@@ -217,6 +233,8 @@ export const sessionWrite = (id: string, text: string) => writer.send(id, text);
 export const sessionResize = (id: string, cols: number, rows: number) =>
   invoke<void>("session_resize", { id, cols, rows });
 export const sessionClose = (id: string) => invoke<void>("session_close", { id });
+/** The user disconnected a terminal tab that stays open. Also ends a connect under way (`id` = the one given to open*). */
+export const sessionDisconnect = (id: string) => invoke<void>("session_disconnect", { id });
 
 export interface OpenLocal { id?: string; node_id?: string; shell?: string; cwd?: string; admin?: boolean; cols: number; rows: number }
 export const openLocal = (req: OpenLocal) => invoke<SessionInfo>("session_open_local", { req });
@@ -399,21 +417,48 @@ export const tldrUpdate = () => invoke<number>("tldr_update");
 export const tldrBundle = () => invoke<string>("tldr_bundle");
 
 // MCP server (R2-4).
-export interface McpStatus { enabled: boolean; running: boolean; port: number | null; token: string; default_tier: string }
+export interface McpStatus {
+  enabled: boolean; running: boolean;
+  /** Where the server listens now; `saved_port` is the one in the settings (0 = none chosen yet). */
+  port: number | null; saved_port: number;
+  /** The saved port is taken, `port` is a temporary one. `charon`: by its program name; `same_data`: on this data folder. */
+  busy: { port: number; reserved: boolean; program: string | null; charon: boolean; same_data: boolean } | null;
+  token: string;
+  token_kept: { kind: "saved" } | { kind: "each-start" } | { kind: "not-saved"; why: string } | null;
+  new_token_at_start: boolean;
+  /** The chosen port could not be written to the settings: why. */
+  port_unsaved: string | null;
+  default_tier: string;
+}
 export const mcpStatus = () => invoke<McpStatus>("mcp_status");
 export const mcpSetEnabled = (enabled: boolean) => invoke<McpStatus>("mcp_set_enabled", { enabled });
 export const mcpRegenToken = () => invoke<McpStatus>("mcp_regen_token");
+/** Null = a new free one. A taken port's replacement comes with a new token. */
+export const mcpSetPort = (port: number | null) => invoke<McpStatus>("mcp_set_port", { port });
+export const mcpRetryPort = () => invoke<McpStatus>("mcp_retry_port");
+export const mcpNewTokenAtStart = (on: boolean) => invoke<McpStatus>("mcp_new_token_at_start", { on });
 export const mcpConfig = (kind: "http" | "stdio") => invoke<string>("mcp_config", { kind });
 export const mcpAnswer = (reqId: string, value: unknown) => invoke<void>("mcp_answer", { reqId, value });
 /** Open an http(s) URL in the default browser (shell plugin, `shell:allow-open`). */
 export const openUrl = (url: string) => invoke<void>("plugin:shell|open", { path: url });
 /** The MCP tier an agent gets on this session. */
 export const mcpSessionTier = (session: string) => invoke<string>("mcp_session_tier", { session });
+/** A session an MCP client holds (mcp/claims.rs). `auto`: for the command running now only. */
+export interface ClaimView { session: string; client: string; client_id: string; label: string | null; since: number; auto: boolean; own_tab: boolean }
+export const mcpClaims = () => invoke<ClaimView[]>("mcp_claims");
+/** The user takes a session back (Take over / Release); no session = all. */
+export const mcpClaimRelease = (session?: string) => invoke<void>("mcp_claim_release", { session: session ?? null });
+export const onMcpClaims = (cb: (c: ClaimView[]) => void) => listen<ClaimView[]>("mcp:claims", (e) => cb(e.payload));
+/** acquire_local: open a local tab for an agent and answer with its session. */
+export interface McpOpenLocal { req_id: string; shell: string | null; cwd: string | null; title: string }
+export const onMcpOpenLocal = (cb: (p: McpOpenLocal) => void) => listen<McpOpenLocal>("mcp:open_local", (e) => cb(e.payload));
+/** The terminal tab of an interactive Claude Code session connected (its hooks then claim it). */
+export const agentTerminalTab = (agentId: string, session: string) => invoke<void>("agent_terminal_tab", { agentId, session });
 /** Live tool-call activity (`mcp:call`), for the per-tab overlay. */
 export const onMcpCall = (cb: (e: McpCallEvent) => void) => listen<McpCallEvent>("mcp:call", (e) => cb(e.payload));
-/** The MCP server started / stopped. */
-export const onMcpRunning = (cb: (e: { running: boolean; port: number | null }) => void) =>
-  listen<{ running: boolean; port: number | null }>("mcp:running", (e) => cb(e.payload));
+/** The MCP server started / stopped. `busy`: on a temporary port, the saved one is taken. */
+export const onMcpRunning = (cb: (e: { running: boolean; port: number | null; busy: boolean }) => void) =>
+  listen<{ running: boolean; port: number | null; busy: boolean }>("mcp:running", (e) => cb(e.payload));
 export const mcpLog = (lines?: number) => invoke<McpLogLine[]>("mcp_log", { lines });
 export interface McpLogLine { ts: string; tool: string; session: string | null; tier: string; decision: string; ok: boolean; exit_code?: number; duration_ms: number; subject?: string; error?: string }
 /** One session of a multi-session run_command, as its own tier gates it ("approve" = this dialog decides). */
@@ -426,10 +471,13 @@ export const onMcpDesktopGrant = (cb: (p: McpDesktopGrant) => void) => listen<Mc
 /** An MCP desktop_* call for the tab that owns `session`; answer with mcpAnswer(req_id, { ok, … }). */
 export interface McpDesktopReq {
   req_id: string; session: string;
-  op: "screenshot" | "info" | "click" | "move" | "scroll" | "type" | "key" | "wait_idle";
+  /** `disconnect` / `reconnect`: close_connection / open_connection on a tab an agent opened. */
+  op: "screenshot" | "info" | "click" | "move" | "scroll" | "type" | "key" | "wait_idle" | "disconnect" | "reconnect";
   scale?: number; x?: number; y?: number; dy?: number; button?: "left" | "right" | "middle"; double?: boolean;
   text?: string; keys?: string[]; timeout_s?: number;
 }
+/** What a pane does itself; the rest is DeskLink's. */
+export type McpPaneReq = McpDesktopReq & { op: Exclude<McpDesktopReq["op"], "disconnect" | "reconnect"> };
 export const onMcpDesktop = (cb: (p: McpDesktopReq) => void) => listen<McpDesktopReq>("mcp:desktop", (e) => cb(e.payload));
 export interface McpScrollback { req_id: string; session: string; last_n_commands: number | null; last_n_lines: number | null }
 export interface McpOpenEditor { req_id: string; path: string | null; session: string | null; remote_path: string | null; as_root?: boolean }
@@ -437,12 +485,14 @@ export const onMcpApprove = (cb: (p: McpApprove) => void) => listen<McpApprove>(
 export const onMcpScrollback = (cb: (p: McpScrollback) => void) => listen<McpScrollback>("mcp:scrollback", (e) => cb(e.payload));
 export const onMcpOpenEditor = (cb: (p: McpOpenEditor) => void) => listen<McpOpenEditor>("mcp:open_editor", (e) => cb(e.payload));
 
-// RDP / VNC tabs (Round 4). The desktop client in the tab talks to Charon's local
-// bridge (src-tauri/src/bridge.rs) over the single-use `url`.
-export interface DesktopConnect { id: string; kind: "rdp" | "vnc"; node_id?: string; host?: string; port?: number; user?: string; password?: string }
+// RDP / VNC tabs (Round 4): the desktop client in the tab talks to Charon's local
+// bridge (src-tauri/src/bridge.rs) over the single-use `url`. iLO tabs (Round 8) show
+// the iLO's own page through a proxy (bridge/web.rs).
+export interface DesktopConnect { id: string; kind: "rdp" | "vnc" | "ilo"; node_id?: string; host?: string; port?: number; user?: string; password?: string }
 export interface DesktopConnected {
+  /** RDP/VNC: the bridge route. iLO: the console page, on this tab's own loopback proxy. */
   url: string; host: string; port: number; user: string | null;
-  /** RDP only: the web client does NLA itself. VNC logs in inside the bridge. */
+  /** RDP only: the web client does NLA itself. VNC and iLO logins happen in Rust. */
   password: string | null;
   settings: DesktopSettings; via: string | null;
   /** An agent has control of this desktop (MCP grant); expiry null = until revoked. */
@@ -459,13 +509,50 @@ export function onDesktopCert(id: string, cb: (p: CertPrompt) => void): Promise<
   return listen<CertPrompt>(`desktop:cert:${id}`, (e) => cb(e.payload));
 }
 export const desktopCertAnswer = (id: string, accept: boolean) => invoke<void>("desktop_cert_answer", { id, accept });
-export type DesktopEvent = { kind: "connected"; addr: string } | { kind: "closed"; error: string | null } | { kind: "drives"; ok: boolean; message: string };
+/** iLO: why the console was refused or ended. */
+export interface ConsoleReason { code: RefusalCode | "error"; message: string }
+export type DesktopEvent = { kind: "connected"; addr: string } | { kind: "closed"; error: string | null; reason?: ConsoleReason | null }
+  | { kind: "refused"; reason: ConsoleReason }
+  /** iLO: a text being typed; `sent` null = it ended. */
+  /** iLO: a line for the connection list (consolelog.ts). */
+  | { kind: "note"; what: string; ms: number | null }
+  /** iLO: what it says it is, and how a step of the connection went (consolesteps.ts). */
+  | { kind: "model"; name: string | null; firmware: string | null; view_only: boolean }
+  | ({ kind: "step" } & StepEvent)
+  | { kind: "typing"; sent: number | null; total: number } | { kind: "drives"; ok: boolean; message: string };
 export function onDesktopEvent(id: string, cb: (e: DesktopEvent) => void): Promise<UnlistenFn> {
   return listen<DesktopEvent>(`desktop:event:${id}`, (e) => cb(e.payload));
 }
 /** An agent's control of a desktop session started or ended (`expires_in_ms` null = until revoked / tab closed). */
 export interface DesktopGrant { session: string; granted: boolean; expires_in_ms: number | null }
 export const onDesktopGrant = (cb: (g: DesktopGrant) => void) => listen<DesktopGrant>("desktop:grant", (e) => cb(e.payload));
+/** A desktop tab that stays open is disconnected, by the user or (`agent`) by close_connection. Resolves with why the iLO session may still be open, if so. */
+export const desktopDisconnect = (id: string, agent = false) => invoke<string | null>("desktop_disconnect", { id, agent });
+/** How a desktop tab is, for the MCP tools that open and close connections. `code`: why, never the text. */
+export const desktopTabState = (s: { id: string; kind: string; nodeId?: string; status: string; retrying: boolean; code?: string; off: boolean }) => invoke<void>("desktop_tab_state", s);
+/** open_connection: a new tab for a saved connection, without the keyboard; answer with mcpAnswer(req_id, { ok }). */
+export interface McpOpenDesktop { req_id: string; session: string; node_id: string }
+export const onMcpOpenDesktop = (cb: (p: McpOpenDesktop) => void) => listen<McpOpenDesktop>("mcp:open_desktop", (e) => cb(e.payload));
+/** iLO: the user chose to take the console from whoever has it (the page's next connection). */
+export const desktopTakeOver = (id: string) => invoke<void>("desktop_take_over", { id });
+/** iLO of a generation Charon doesn't know: the user allowed typing, for this connection. */
+export const desktopAllowTyping = (id: string) => invoke<void>("desktop_allow_typing", { id });
+/** iLO: its page failed; end the login now, the tab stays as it is. */
+export const desktopSignOut = (id: string) => invoke<void>("desktop_sign_out", { id });
+/** iLO: the *steady keys* switch and how long a key is held (0 = down and up together), from now on in this tab. */
+export const desktopSteadyKeys = (id: string, on: boolean, holdMs: number) => invoke<void>("desktop_steady_keys", { id, on, holdMs });
+/** iLO Send text: `keys` presses, `newlines` of them Enter; `unsupported` = no key in this layout. */
+export interface TextCheck { keys: number; newlines: number; unsupported: string[]; too_long: boolean }
+export const desktopTypeCheck = (text: string, layout: KeyLayout) => invoke<TextCheck>("desktop_type_check", { text, layout });
+/** Type a text, or a vault credential's password (read in Rust, never sent here). Resolves when done. */
+export const desktopType = (req: { id: string; text?: string; credential?: string; layout?: KeyLayout; delay_ms?: number }) =>
+  invoke<{ sent: number; total: number; cancelled: boolean }>("desktop_type", { req });
+export const desktopTypeStop = (id: string) => invoke<void>("desktop_type_stop", { id });
+/** iLO: one key or combo, by the MCP key names. */
+export const desktopPress = (id: string, keys: string[], layout?: KeyLayout) => invoke<void>("desktop_press", { id, keys, layout });
+/** iLO pointer: `buttons` 1 left, 2 right, 4 middle. */
+export const desktopMouse = (id: string, m: { x: number; y: number; width: number; height: number; buttons: number; wheel: number }) =>
+  invoke<void>("desktop_mouse", { id, ...m });
 export const desktopRevoke = (id: string) => invoke<boolean>("desktop_revoke", { id });
 /** RDP clipboard files: walk the local files/folders a user sends. */
 export const desktopFilesList = (paths: string[]) => invoke<LocalEntry[]>("desktop_files_list", { paths });

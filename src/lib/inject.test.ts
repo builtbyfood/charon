@@ -110,3 +110,12 @@ test("the recorded echo is of the current bash injection", () => {
     "shell-integration/bash.sh or posixInjection changed: re-run `node scripts/record-inject-echo.ts` with a bash >= 5",
   );
 });
+
+test("a swallow cut off by a Disconnect hides nothing of the next session", () => {
+  const s = new InjectionSwallower();
+  s.start("hook", 0);
+  assert.equal(s.filter(enc("half an echo"), 10).length, 0);
+  s.cancel();
+  assert.equal(s.swallowing, false);
+  assert.equal(dec(s.filter(enc("welcome\r\n$ "), 20)), "welcome\r\n$ ");
+});

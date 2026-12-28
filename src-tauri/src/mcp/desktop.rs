@@ -1,5 +1,5 @@
-//! MCP desktop tools (R4-5) on RDP/VNC sessions. The tab that owns the session
-//! does the work (`mcp:desktop` → DesktopPane, answered with `mcp_answer`); this
+//! MCP desktop tools (R4-5) on RDP/VNC and iLO sessions. The tab that owns the session
+//! does the work (`mcp:desktop` → DesktopPane or ConsolePane, answered with `mcp_answer`); this
 //! side gates, grants and logs.
 //!
 //! Control (`desktop_click` … `desktop_key`) is granted per session, not per
@@ -31,10 +31,9 @@ pub fn is_control(name: &str) -> bool {
 
 pub fn specs() -> Vec<Value> {
     let s = |props: Value, required: Value| json!({ "type": "object", "properties": props, "required": required });
-    let sess =
-        json!({ "type": "string", "description": "an rdp or vnc session id from list_sessions" });
+    let sess = json!({ "type": "string", "description": "an rdp, vnc or ilo session id from list_sessions" });
     vec![
-        json!({ "name": "desktop_screenshot", "description": "PNG of an RDP/VNC session's desktop. `scale` 0.25–1.0 (default 0.5) shrinks the image to save tokens; the text part gives the desktop size and frame_age_ms (how long since the client last drew; a large value after an action means the picture may be stale). Coordinates for the other desktop tools are always full-size desktop pixels.",
+        json!({ "name": "desktop_screenshot", "description": "PNG of an RDP/VNC session's desktop or an iLO console (the server's own screen, also in firmware and boot menus). `scale` 0.25–1.0 (default 0.5) shrinks the image to save tokens; the text part gives the desktop size and frame_age_ms (how long since the client last drew; a large value after an action means the picture may be stale). Coordinates for the other desktop tools are always full-size desktop pixels.",
           "inputSchema": s(json!({ "session": sess, "scale": { "type": "number" } }), json!(["session"])) }),
         json!({ "name": "desktop_info", "description": "Desktop size (as drawn now), the tab's view scale, last pointer position, connection state, frame_age_ms / page_visible, the session's tier, whether control is granted right now (control), whether a grant dialog is open (approval_pending), and what the next control call will do (control_note).",
           "inputSchema": s(json!({ "session": sess }), json!(["session"])) }),
@@ -44,7 +43,7 @@ pub fn specs() -> Vec<Value> {
           "inputSchema": s(json!({ "session": sess, "x": { "type": "integer" }, "y": { "type": "integer" } }), json!(["session", "x", "y"])) }),
         json!({ "name": "desktop_scroll", "description": "Scroll the wheel at x,y: dy > 0 scrolls down, < 0 up, in notches. Needs control.",
           "inputSchema": s(json!({ "session": sess, "x": { "type": "integer" }, "y": { "type": "integer" }, "dy": { "type": "integer" } }), json!(["session", "x", "y", "dy"])) }),
-        json!({ "name": "desktop_type", "description": "Type text (unicode) into whatever has focus. Use desktop_key for Enter, Tab, shortcuts. Needs control.",
+        json!({ "name": "desktop_type", "description": "Type text (unicode) into whatever has focus. Use desktop_key for Enter, Tab, shortcuts. On an ilo session it is typed key by key (about 20 a second, at most 2000 characters a call, only characters of the connection's keyboard layout; a line break presses Enter). Needs control.",
           "inputSchema": s(json!({ "session": sess, "text": { "type": "string" } }), json!(["session", "text"])) }),
         json!({ "name": "desktop_key", "description": "Press a key or combo: enter, esc, tab, f5, win+r, ctrl+shift+esc, alt+tab… Modifiers ctrl alt shift win, one other key. ctrl+alt+del, win+l, alt+f4 and power keys ask the user every time. Needs control.",
           "inputSchema": s(json!({ "session": sess, "combo": { "type": "string" } }), json!(["session", "combo"])) }),
@@ -98,6 +97,28 @@ fn wait_secs(args: &Value) -> u64 {
         .and_then(|v| v.as_u64())
         .unwrap_or(10)
         .clamp(1, 120)
+}
+
+/// Characters of one `desktop_type` on an iLO console.
+const MAX_CONSOLE_TEXT: usize = 2000;
+
+/// How long an iLO console may take to type `chars`: hold, pause, and timers that run
+/// late (Windows rounds them up to 16 ms).
+fn typing_time(chars: usize, delay: Duration) -> Duration {
+    (delay + Duration::from_millis(60)) * chars as u32
+}
+
+/// The connection's pause between typed keys.
+async fn key_delay(state: &AppState, session: &str) -> Duration {
+    let node = state.sessions.info(session).await.and_then(|i| i.node_id);
+    let set = match node {
+        Some(id) => {
+            let store = state.store.lock().await;
+            store.effective(&id).ok().and_then(|e| e.desktop)
+        }
+        None => None,
+    };
+    Duration::from_millis(set.and_then(|d| d.key_delay_ms).unwrap_or(15).into())
 }
 
 /// Tell every window whether `session` is under agent control (the banner).
@@ -204,11 +225,18 @@ pub async fn call(state: &AppState, mcp: &McpShared, name: &str, args: Value) ->
         )
         .await;
     };
-    if info.kind != "rdp" && info.kind != "vnc" {
+    if !crate::desktop::is_desktop(&info.kind) {
         return fail("allow", format!(
-            "session {session} is a {} session; the desktop tools need an rdp or vnc one (use run_command / read_scrollback for terminals)",
+            "session {session} is a {} session; the desktop tools need an rdp, vnc or ilo one (use run_command / read_scrollback for terminals)",
             info.kind
         )).await;
+    }
+
+    // Before anything is asked of the user. desktop_info still tells the state.
+    if name != "desktop_info" {
+        if let Some(why) = mcp.tabs.refusal(&session) {
+            return fail("allow", why).await;
+        }
     }
 
     let mut decision = "allow";
@@ -222,6 +250,10 @@ pub async fn call(state: &AppState, mcp: &McpShared, name: &str, args: Value) ->
             Tier::ExecApprove if !mcp.desktop.active(&session, now) => {
                 match ask_grant(state, mcp, &session).await {
                     Some(len) => {
+                        // Disconnected while the dialog was open.
+                        if let Some(why) = mcp.tabs.refusal(&session) {
+                            return fail("approved", why).await;
+                        }
                         let left = mcp.desktop.grant(&session, len, Instant::now());
                         announce_grant(&app, &session, left, true);
                         decision = "approved";
@@ -312,7 +344,25 @@ async fn run(
             }
         }
     }
-    let reply = ask_frontend_for(state, mcp, "mcp:desktop", payload, timeout).await?;
+    let console = state
+        .consoles
+        .get(session)
+        .filter(|_| name == "desktop_type");
+    if console.is_some() {
+        let chars = args["text"].as_str().map_or(0, |t| t.chars().count());
+        if chars > MAX_CONSOLE_TEXT {
+            return Err(format!(
+                "{chars} characters; at most {MAX_CONSOLE_TEXT} a call on an ilo session"
+            ));
+        }
+        timeout += typing_time(chars, key_delay(state, session).await);
+    }
+    let reply = ask_frontend_for(state, mcp, "mcp:desktop", payload, timeout).await;
+    if let (Err(_), Some(c)) = (&reply, console) {
+        // Nobody waits for it any more: don't go on typing.
+        c.stop_keys().await;
+    }
+    let reply = reply?;
     if reply.get("ok").and_then(|v| v.as_bool()) != Some(true) {
         return Err(reply
             .get("error")
@@ -364,6 +414,7 @@ async fn run(
             o.insert(
                 "control_note".into(),
                 json!(match (tier, active) {
+                    _ if mcp.tabs.refusal(session).is_some() => "the tab is disconnected",
                     (Tier::Read, _) => "read tier: input is refused",
                     (_, true) => "input is accepted",
                     (Tier::ExecApprove, false) =>

@@ -1,7 +1,8 @@
 // NodeEditor's form model ⇄ Settings. Pure so it can be unit-tested: every
 // field the store returns as null must come back as "inherit" ("" in the form)
 // and go out as undefined, never as a stringified "null" or a flipped boolean.
-import type { DesktopSettings, DriveShare, Kind, ResizeMode, Settings, SerialSettings } from "./api";
+import { isDesktopKind } from "./kinds.ts";
+import type { DesktopSettings, DriveShare, KeyLayout, Kind, ResizeMode, Settings, SerialSettings } from "./api";
 import { forwardSettings, rowFrom, type FwdRow } from "./forwards.ts";
 
 /** Strings for text inputs and selects; "" = inherit / unset. */
@@ -15,6 +16,8 @@ export interface NodeForm {
   font: string; fontSize: number | undefined;
   /** RDP/VNC: "" = inherit. */
   domain: string; resize: "" | ResizeMode; width: string; height: string; viewOnly: "" | "true" | "false";
+  /** iLO: "" = inherit. */
+  steady: "" | "true" | "false"; keyHold: string; keyDelay: string; keyLayout: "" | KeyLayout;
   /** RDP shared folders; null = inherit, [] = none here. */
   drives: DriveShare[] | null;
   /** SSH / folder: this node's own port forwards, and inherited ones switched off. */
@@ -51,6 +54,10 @@ export function formFromSettings(s: Settings): NodeForm {
     width: s.desktop?.width ? String(s.desktop.width) : "",
     height: s.desktop?.height ? String(s.desktop.height) : "",
     viewOnly: s.desktop?.view_only == null ? "" : s.desktop.view_only ? "true" : "false",
+    steady: s.desktop?.steady_keys == null ? "" : s.desktop.steady_keys ? "true" : "false",
+    keyHold: s.desktop?.key_hold_ms == null ? "" : String(s.desktop.key_hold_ms),
+    keyDelay: s.desktop?.key_delay_ms == null ? "" : String(s.desktop.key_delay_ms),
+    keyLayout: s.desktop?.key_layout ?? "",
     drives: s.desktop?.drives == null ? null : s.desktop.drives.map((d) => ({ name: d.name, path: d.path, read_only: d.read_only === true })),
     forwards: (s.forwards ?? []).map(rowFrom),
     forwardsOff: [...(s.forwards_off ?? [])],
@@ -80,7 +87,7 @@ export type FormResult = { ok: true; settings: Settings } | { ok: false; error: 
 /** Validate and convert; fields the node kind does not use are dropped. */
 export function settingsFromForm(f: NodeForm, kind: Kind): FormResult {
   const isFolder = kind === "folder", isLocal = kind === "local", isSerial = kind === "serial";
-  const isDesktop = kind === "rdp" || kind === "vnc";
+  const isDesktop = isDesktopKind(kind);
   const isSsh = !isFolder && !isLocal && !isSerial && !isDesktop;
   const isTerminal = !isDesktop;
 
@@ -97,10 +104,24 @@ export function settingsFromForm(f: NodeForm, kind: Kind): FormResult {
     };
   }
   const p = f.port.trim() === "" ? undefined : Number(f.port);
-  if (p !== undefined && (!Number.isInteger(p) || p < 1 || p > 65535)) return { ok: false, error: "port must be 1–65535" };
+  if (p !== undefined && !isLocal && !isSerial && (!Number.isInteger(p) || p < 1 || p > 65535)) return { ok: false, error: "port must be 1–65535" };
   const tagList = f.tags.split(",").map((t) => t.trim()).filter(Boolean);
   let desktop: DesktopSettings | undefined;
-  if (isDesktop || isFolder) {
+  if (kind === "ilo" || isFolder) {
+    // A folder keeps what it has; the editor shows these on iLO connections only.
+    const ms = (v: string, what: string, max: number): number | undefined | string => {
+      if (!v.trim()) return undefined;
+      const n = Number(v);
+      return Number.isInteger(n) && n >= 0 && n <= max ? n : `${what} must be 0–${max} ms`;
+    };
+    const hold = ms(f.keyHold, "key hold", 100), delay = ms(f.keyDelay, "key delay", 1000);
+    if (typeof hold === "string") return { ok: false, error: hold };
+    if (typeof delay === "string") return { ok: false, error: delay };
+    const d: DesktopSettings = { steady_keys: f.steady === "" ? undefined : f.steady === "true", key_hold_ms: hold, key_delay_ms: delay, key_layout: f.keyLayout || undefined };
+    if (Object.values(d).some((v) => v !== undefined)) desktop = d;
+  }
+  // An iLO console has none of these: its picture is what the server shows.
+  if ((isDesktop && kind !== "ilo") || isFolder) {
     const dim = (v: string, what: string): number | undefined | string => {
       if (!v.trim()) return undefined;
       const n = Number(v);
@@ -123,7 +144,7 @@ export function settingsFromForm(f: NodeForm, kind: Kind): FormResult {
       view_only: kind !== "rdp" && f.viewOnly !== "" ? f.viewOnly === "true" : undefined,
       drives,
     };
-    if (Object.values(d).some((v) => v !== undefined)) desktop = d;
+    if (Object.values(d).some((v) => v !== undefined)) desktop = { ...desktop, ...d };
   }
   const startupList = f.startup.split("\n").map((l) => l.trimEnd()).filter(Boolean);
   let fwd: Pick<Settings, "forwards" | "forwards_off"> = {};
@@ -139,10 +160,10 @@ export function settingsFromForm(f: NodeForm, kind: Kind): FormResult {
     cwd: isLocal ? f.cwd.trim() || undefined : undefined,
     remote_shell: isSsh || isFolder ? f.remoteShell.trim() || undefined : undefined,
     serial,
-    port: p,
-    user: f.user.trim() || undefined,
-    credential: f.credential || undefined,
-    jump_host: f.jump.trim() || undefined,
+    port: isLocal || isSerial ? undefined : p,
+    user: isLocal || isSerial ? undefined : f.user.trim() || undefined,
+    credential: isSerial ? undefined : f.credential || undefined,
+    jump_host: isLocal || isSerial ? undefined : f.jump.trim() || undefined,
     color: f.color || undefined,
     tags: tagList.length ? tagList : undefined,
     startup: isTerminal && startupList.length ? startupList : undefined,

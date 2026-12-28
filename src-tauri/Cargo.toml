@@ -1,6 +1,6 @@
 [package]
 name = "charon"
-version = "0.8.3"
+version = "0.11.4"
 description = "Connection manager, terminal, editor and MCP bridge for engineers"
 authors = ["Travis DeLuca"]
 license = "Apache-2.0"
@@ -79,6 +79,12 @@ ironrdp-rdpdr = "0.9.0"
 ironrdp-rdpdr-native = "0.9.0"
 rustls = "0.23"
 tokio-rustls = "0.26"
+# bridge/web.rs: the local proxy in front of an iLO's HTML5 console (HTTP/1.1 both
+# ways, WebSocket upgrades). The versions reqwest already pulls in.
+hyper = { version = "1.11", default-features = false, features = ["server", "client", "http1"] }
+hyper-util = { version = "0.1.20", default-features = false, features = ["tokio"] }
+http-body-util = "0.1.5"
+bytes = "1"
 # VNC authentication in the bridge (the webview never sees the VNC password):
 # DES for the VNC challenge (des 0.8 = the cipher 0.4 line aes/cbc already use).
 des = "0.8"
@@ -96,6 +102,8 @@ gtk = "0.18"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
+# mcp/owner.rs: which program listens on a port; the version tokio already pulls in.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_System_Threading"] }
 
 [profile.release]
 codegen-units = 1
@@ -105,7 +113,7 @@ panic = "abort"
 strip = true
 
 [dev-dependencies]
-bytes = "1"           # russh channel data (tests build ChannelMsg::Data)
 rcgen = "0.14"        # bridge tests: a self-signed RDP server certificate
 tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }  # virtual time (steady keys)
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect"] }  # bridge tests: the client side

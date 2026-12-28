@@ -12,9 +12,10 @@
   import DocsPanel from "./DocsPanel.svelte";
   import AgentsPanel from "./AgentsPanel.svelte";
   import type { AgentStartOpts } from "./api";
+  import { defaultPort, isDesktopKind } from "./kinds";
   import ContextMenu from "./ContextMenu.svelte";
 
-  let { onopen, onbroadcast, onquick, onlocal, oneditor, onmcp, onsettings, docsView = $bindable(false), docsCommand, docsSession, vault, onunlock,
+  let { onopen, onbroadcast, onquick, onlocal, oneditor, onmcp, mcpBusy = false, onsettings, docsView = $bindable(false), docsCommand, docsSession, vault, onunlock,
     agentsOn = false, agentsView = $bindable(false), onagentheadless, onagentwatch, onagentterminal, onagentshow }: {
     onopen: (n: Node, color?: string, font?: SessionFont) => void;
     /** "Broadcast to folder": every host under the folder (nested too), in tree order. */
@@ -24,6 +25,8 @@
     onlocal: (admin?: boolean) => void;
     oneditor: () => void;
     onmcp: () => void;
+    /** The MCP server's saved port is taken. */
+    mcpBusy?: boolean;
     onsettings: () => void;
     docsView: boolean;
     docsCommand: string | null;
@@ -180,9 +183,9 @@
           ? (eff.shell ?? "local shell")
           : n.kind === "serial"
           ? `${eff.serial?.port ?? "?"} ${eff.serial?.baud ?? 9600}`
-          : `${eff.user ? eff.user + "@" : ""}${eff.host ?? ""}${eff.port && eff.port !== (n.kind === "rdp" ? 3389 : n.kind === "vnc" ? 5900 : 22) ? ":" + eff.port : ""}`}
+          : `${eff.user ? eff.user + "@" : ""}${eff.host ?? ""}${eff.port && eff.port !== defaultPort(n.kind) ? ":" + eff.port : ""}`}
         <button class="name host" title="{n.name}  {target}" onclick={() => onopen(n, inheritedColor(n), fontOf(nodes, n))}>
-          <span class="swatch"></span><span class="label">{n.name}</span>{#if n.kind === "rdp" || n.kind === "vnc"}<span class="kindtag">{n.kind}</span>{/if}{@render fwdBadge(n)}
+          <span class="swatch"></span><span class="label">{n.name}</span>{#if isDesktopKind(n.kind)}<span class="kindtag">{n.kind}</span>{/if}{@render fwdBadge(n)}
           <span class="dim">{target}</span>
         </button>
         <span class="acts">
@@ -237,7 +240,7 @@
     <button onclick={() => onlocal(true)} title="Elevated local shell: Windows sudo (inline mode) or sudo -i">Local (admin)</button>
     <button onclick={oneditor} title="Open the editor tab">Editor</button>
     <button onclick={onsettings} title="Terminal renderer and diagnostics">Settings</button>
-    <button onclick={onmcp} title="MCP server settings (let an agent drive your sessions)">MCP</button>
+    <button onclick={onmcp} class:mcpbusy={mcpBusy} title={mcpBusy ? "The MCP server's port is in use by another program. Click for details." : "MCP server settings (let an agent drive your sessions)"}>MCP{mcpBusy ? " ⚠" : ""}</button>
     <button onclick={() => (importing = true)}>Import…</button>
   </div>
   <section class="creds">
@@ -323,7 +326,7 @@
 {/if}
 {#if editing}
   {#key editing.node.id}
-    <NodeEditor node={editing.node} inherited={inheritedFor(editing.node)} {creds} isNew={editing.isNew}
+    <NodeEditor node={editing.node} {nodes} inherited={inheritedFor(editing.node)} {creds} isNew={editing.isNew}
       onsave={saveEdit} oncancel={() => (editing = null)} />
   {/key}
 {/if}
@@ -376,4 +379,5 @@
   .creds .edit button { visibility: visible; border: 1px solid var(--line); padding: 1px 8px; color: var(--fg); }
   .creds .hint, .creds .err { color: var(--fg-dim); font-size: 12px; padding: 2px 10px; margin: 0; }
   .creds .err { color: var(--danger); }
+  button.mcpbusy { border-color: var(--warn); color: var(--warn); }
 </style>

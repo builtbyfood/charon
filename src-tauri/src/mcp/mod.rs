@@ -10,11 +10,18 @@
 //! run_command / sftp_put pop an in-app approval; `trusted` = no prompt. Every
 //! call is appended to `data/mcp.log`.
 
+pub mod claims;
+pub mod claimtools;
 pub mod desktop;
 pub mod forwards;
 pub mod http;
+pub mod opentools;
+pub mod owner;
 pub mod rpc;
 pub mod stdio;
+pub mod steady;
+#[cfg(test)]
+mod steady_tests;
 pub mod tools;
 
 use crate::AppState;
@@ -90,12 +97,19 @@ pub fn gate(kind: ToolKind, tier: Tier) -> Decision {
 
 /// Runtime state of the MCP server, held in `AppState`.
 pub struct McpState {
-    /// Bearer token for the HTTP transport (regenerated on demand / at start).
+    /// Bearer token for the HTTP transport, and how long it lasts (`steady.rs`).
+    /// `load_token` puts the saved one here.
     pub token: Mutex<String>,
+    pub token_kept: Mutex<Option<steady::Kept>>,
+    /// The saved port was taken: the server runs on a temporary one.
+    pub port_busy: Mutex<Option<steady::Busy>>,
+    /// The chosen port could not be saved: why.
+    pub port_unsaved: Mutex<Option<String>>,
     /// Bound port once the server is listening.
     pub port: Mutex<Option<u16>>,
     running: AtomicBool,
-    stop_tx: Mutex<Option<oneshot::Sender<()>>>,
+    /// The server; held locked while it starts or stops.
+    server: Mutex<Option<http::Server>>,
     /// Pending approvals / frontend round-trips, answered by commands.
     pending: Mutex<HashMap<String, oneshot::Sender<serde_json::Value>>>,
     /// Sessions the user chose "always allow for this session" on.
@@ -106,29 +120,84 @@ pub struct McpState {
     pub desktop: crate::desktop::Grants,
     /// Desktop sessions whose grant dialog is open (desktop_info `approval_pending`).
     pub desktop_pending: crate::desktop::Pending,
+    /// Every desktop tab, as the tabs report themselves.
+    pub tabs: crate::desktop::tabs::Tabs,
+    /// Held while open_connection asks the user.
+    pub open_dialogs: Mutex<()>,
     /// The `clientInfo.name` of the last client that sent `initialize` (shown on the
     /// activity bar). One token serves every client, so this is the latest, not per call.
     pub client: std::sync::Mutex<Option<String>>,
+    /// Clients by the `Mcp-Session-Id` Charon gave them at `initialize` → their
+    /// `clientInfo.name`. A client's DELETE (it is leaving) removes it and ends its claims.
+    clients: std::sync::Mutex<HashMap<String, String>>,
+    /// Session claims (`claims.rs`).
+    pub claims: claims::Claims,
 }
 
 impl Default for McpState {
     fn default() -> Self {
         Self {
             token: Mutex::new(gen_token()),
+            token_kept: Mutex::new(None),
+            port_busy: Mutex::new(None),
+            port_unsaved: Mutex::new(None),
             port: Mutex::new(None),
             running: AtomicBool::new(false),
-            stop_tx: Mutex::new(None),
+            server: Mutex::new(None),
             pending: Mutex::new(HashMap::new()),
             always: Mutex::new(HashSet::new()),
             busy: std::sync::Mutex::new(HashSet::new()),
             desktop: Default::default(),
             desktop_pending: Default::default(),
+            tabs: Default::default(),
+            open_dialogs: Default::default(),
             client: std::sync::Mutex::new(None),
+            clients: std::sync::Mutex::new(HashMap::new()),
+            claims: claims::Claims::default(),
         }
     }
 }
 
 impl McpState {
+    /// `initialize`: a new client. Returns the id it sends back as `Mcp-Session-Id`.
+    pub fn register_client(&self, name: Option<String>) -> String {
+        let id = uuid::Uuid::new_v4().to_string();
+        let name = name.unwrap_or_default();
+        self.clients.lock().unwrap().insert(id.clone(), name);
+        id
+    }
+
+    /// The client behind a request: its `Mcp-Session-Id` if it sent one (an id
+    /// from before a restart is taken as given, named after the last client), else
+    /// "anon" (a client that ignores session ids: its claims end with the server or
+    /// their TTL).
+    pub fn caller(&self, session_id: Option<&str>) -> claims::Caller {
+        let last = self.client.lock().unwrap().clone().unwrap_or_default();
+        let id = session_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 128);
+        let raw = match id {
+            Some(id) => self
+                .clients
+                .lock()
+                .unwrap()
+                .entry(id.to_string())
+                .or_insert_with(|| last.clone())
+                .clone(),
+            None => last,
+        };
+        claims::Caller {
+            id: id.unwrap_or("anon").to_string(),
+            name: claims::display_name(&raw),
+        }
+    }
+
+    /// The client is leaving (HTTP DELETE): forget it, end its claims.
+    pub fn client_gone(&self, session_id: &str) -> Vec<String> {
+        self.clients.lock().unwrap().remove(session_id);
+        self.claims.release_client(session_id)
+    }
+
     pub fn is_running(&self) -> bool {
         self.running.load(Ordering::SeqCst)
     }
@@ -355,11 +424,12 @@ pub fn announce_start(
 }
 
 /// The server started or stopped (`mcp:running`), so overlays can show or hide.
-pub fn announce_running(app: &tauri::AppHandle, running: bool, port: Option<u16>) {
+/// `busy`: on a temporary port, as the saved one is taken.
+pub fn announce_running(app: &tauri::AppHandle, running: bool, port: Option<u16>, busy: bool) {
     use tauri::Emitter;
     let _ = app.emit(
         "mcp:running",
-        serde_json::json!({ "running": running, "port": port }),
+        serde_json::json!({ "running": running, "port": port, "busy": busy }),
     );
 }
 
@@ -376,41 +446,158 @@ pub type McpShared = Arc<McpState>;
 
 // ---------------------------------------------------------------- control
 
-/// {port, token} written beside the data so the stdio shim can reach the server.
-fn endpoint_path(state: &AppState) -> std::path::PathBuf {
-    state.paths.data_dir.join("mcp-endpoint.json")
+/// The token of this run: the saved one, or a new one (once per run).
+pub async fn load_token(state: &AppState) {
+    let mut kept = state.mcp.token_kept.lock().await;
+    if kept.is_none() {
+        let each = state.profile.read().unwrap().mcp.new_token_at_start;
+        let (token, k) = steady::token_at_start(&state.paths.data_dir, each, write_private);
+        if let steady::Kept::NotSaved(why) = &k {
+            tracing::warn!("mcp token not saved, it lasts for this run: {why}");
+        }
+        *state.mcp.token.lock().await = token;
+        *kept = Some(k);
+    }
 }
 
-/// Start the HTTP server (idempotent). Returns the bound port.
-pub async fn start(app: &tauri::AppHandle, state: &AppState, port: u16) -> anyhow::Result<u16> {
-    if state.mcp.is_running() {
-        return Ok(state.mcp.port.lock().await.unwrap_or(0));
-    }
-    let (tx, rx) = oneshot::channel();
-    let bound = http::serve(app.clone(), state.mcp.clone(), port, rx).await?;
-    *state.mcp.stop_tx.lock().await = Some(tx);
-    state.mcp.running.store(true, Ordering::SeqCst);
+/// A new token, saved if tokens are. The server must be started again to use it.
+pub async fn new_token(state: &AppState) {
+    let mut kept = state.mcp.token_kept.lock().await;
+    let token = gen_token();
+    *kept = Some(if state.profile.read().unwrap().mcp.new_token_at_start {
+        steady::Kept::EachStart
+    } else {
+        steady::save_token(&state.paths.data_dir, &token, write_private)
+    });
+    *state.mcp.token.lock().await = token;
+}
+
+/// Save the token in use for the next starts, or stop doing so.
+pub async fn keep_token(state: &AppState, keep: bool) -> anyhow::Result<()> {
+    let mut kept = state.mcp.token_kept.lock().await;
     let token = state.mcp.token.lock().await.clone();
-    let ep = serde_json::json!({ "port": bound, "token": token });
-    let ep_path = endpoint_path(state);
-    // The token is a secret: the file is the user's alone before the token goes in.
-    if let Err(e) = write_private(&ep_path, &serde_json::to_vec(&ep).unwrap_or_default()) {
-        tracing::warn!("mcp endpoint file: {e:#}");
+    *kept = Some(if keep {
+        steady::save_token(&state.paths.data_dir, &token, write_private)
+    } else {
+        steady::forget_token(&state.paths.data_dir)?;
+        steady::Kept::EachStart
+    });
+    Ok(())
+}
+
+/// Change the MCP settings and write them; nothing changes if they can't be written.
+pub fn change_settings(
+    state: &AppState,
+    change: impl FnOnce(&mut crate::profile::Mcp),
+) -> anyhow::Result<()> {
+    let mut p = state.profile.write().unwrap();
+    let mut new = p.clone();
+    change(&mut new.mcp);
+    crate::profile::save(&state.paths.data_dir, &new)?;
+    *p = new;
+    Ok(())
+}
+
+/// The saved port, chosen now if there is none yet.
+async fn saved_port(state: &AppState) -> anyhow::Result<u16> {
+    let port = state.profile.read().unwrap().mcp.port;
+    if port != 0 {
+        return Ok(port);
     }
-    announce_running(app, true, Some(bound));
+    let port = steady::choose_port(0).map_err(anyhow::Error::msg)?;
+    let saved = change_settings(state, |m| m.port = port);
+    if let Err(e) = &saved {
+        tracing::warn!("mcp port not saved: {e:#}");
+    }
+    *state.mcp.port_unsaved.lock().await = saved.err().map(|e| format!("{e:#}"));
+    Ok(port)
+}
+
+/// Start the HTTP server (idempotent) on the saved port, or on a temporary one if that is
+/// still taken after `patience`. Returns the bound port.
+pub async fn start(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    patience: Duration,
+) -> anyhow::Result<u16> {
+    let mut server = state.mcp.server.lock().await;
+    if let Some(s) = &*server {
+        return Ok(s.port);
+    }
+    load_token(state).await;
+    let data = &state.paths.data_dir;
+    // One left from a crash would send the stdio proxy to a port that isn't ours yet.
+    steady::remove_endpoint(data);
+    let port = saved_port(state).await?;
+    let other = steady::other_instance(data);
+    let (listener, busy) = match steady::bind_patiently(port, patience).await {
+        Ok(l) => (l, None),
+        Err(mut b) => {
+            b.same_data = other.as_ref().is_some_and(|o| o.port == port);
+            tracing::warn!(port, program = ?b.program, "mcp port taken, using a temporary one");
+            let l = steady::bind(0)
+                .map_err(|_| anyhow::anyhow!("no local port to be had for the MCP server"))?;
+            (l, Some(b))
+        }
+    };
+    let token = state.mcp.token.lock().await.clone();
+    let svc = http::AppService {
+        app: app.clone(),
+        mcp: state.mcp.clone(),
+    };
+    let s = http::serve(listener, token.clone(), Arc::new(svc))?;
+    let bound = s.port;
+    *server = Some(s);
+    *state.mcp.port.lock().await = Some(bound);
+    *state.mcp.port_busy.lock().await = busy.clone();
+    state.mcp.running.store(true, Ordering::SeqCst);
+    // The stdio clients of another Charon on the same data folder stay with that one.
+    if steady::other_instance(data).is_none() {
+        // The token is a secret: the file is the user's alone before the token goes in.
+        if let Err(e) = steady::write_endpoint(data, bound, &token, write_private) {
+            tracing::warn!("mcp endpoint file: {e:#}");
+        }
+    }
+    announce_running(app, true, Some(bound), busy.is_some());
     tracing::info!(port = bound, "mcp server started");
+    // Held claims whose TTL ran out (no call on the session for that long).
+    let (mcp, app2) = (state.mcp.clone(), app.clone());
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(15));
+        while mcp.is_running() {
+            tick.tick().await;
+            let gone = mcp.claims.expire(std::time::Instant::now());
+            if !gone.is_empty() {
+                tracing::info!("[charon] claims: expired {}", gone.join(", "));
+                claims_changed(&app2, &mcp);
+            }
+        }
+    });
     Ok(bound)
+}
+
+/// Every window gets the current claims (`mcp:claims`): tab titles, bars, chips.
+pub fn claims_changed(app: &tauri::AppHandle, mcp: &McpState) {
+    use tauri::Emitter;
+    let _ = app.emit("mcp:claims", mcp.claims.list());
 }
 
 /// Stop the server and remove the endpoint file.
 pub async fn stop(state: &AppState) {
-    if let Some(tx) = state.mcp.stop_tx.lock().await.take() {
-        let _ = tx.send(());
+    let mut server = state.mcp.server.lock().await;
+    steady::remove_endpoint(&state.paths.data_dir);
+    if let Some(s) = server.take() {
+        s.stop().await;
     }
     state.mcp.running.store(false, Ordering::SeqCst);
     *state.mcp.port.lock().await = None;
-    let _ = tokio::fs::remove_file(endpoint_path(state)).await;
-    announce_running(state.sessions.app(), false, None);
+    *state.mcp.port_busy.lock().await = None;
+    announce_running(state.sessions.app(), false, None, false);
+    // No client can reach the server now: their claims end.
+    state.mcp.clients.lock().unwrap().clear();
+    if state.mcp.claims.clear() {
+        claims_changed(state.sessions.app(), &state.mcp);
+    }
     tracing::info!("mcp server stopped");
 }
 
@@ -478,16 +665,6 @@ pub fn token_matches(presented: &str, token: &str) -> bool {
         return false;
     }
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
-}
-
-/// The endpoint the stdio shim connects to (written by `start`).
-pub fn read_endpoint(data_dir: &std::path::Path) -> Option<(u16, String)> {
-    let text = std::fs::read_to_string(data_dir.join("mcp-endpoint.json")).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
-    Some((
-        v.get("port")?.as_u64()? as u16,
-        v.get("token")?.as_str()?.to_string(),
-    ))
 }
 
 #[cfg(test)]
